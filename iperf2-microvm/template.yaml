@@ -204,8 +204,8 @@ Resources:
           # Up to 100 datagrams or 50 ms per batch. Each packet keeps its own ReceivedAt, which is what
           # the statistics use, so batching delay never shows up as jitter.
           Batching:
-            Count: 100
-            TimeoutInSeconds: 0.05
+            Count: 1000
+            TimeoutInSeconds: 0.25
           MetricsEnabled: true
           LogGroupName: !Ref DeliveryLogs
           DestinationArn: !GetAtt Iperf2MicrovmImage.ImageArn
