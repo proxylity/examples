@@ -31,8 +31,7 @@
         "Handler": "index.handler",
         "MemorySize": 1024,
         "Timeout": 10,
-        "Runtime": "nodejs22.x",
-        "InlineCode": {
+        "Runtime": "nodejs24.x",
           "Fn::Join": [
             "\n",
             [
