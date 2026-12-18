@@ -73,11 +73,29 @@
                     "cloudwatch:PutMetricData"
                   ],
                   "Resource": "*"
+                },
+                {
+                  "Sid": "AllowLogsPutLogEvents",
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "${DestinationLogs.Arn}:*"
+                  }
                 }
               ]
             }
           }
         ]
+      }
+    },
+    "DestinationLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/proxylity/udp-listeners/packet-counter-multi-region",
+        "RetentionInDays": 14
       }
     },
     "UdpListener": {
@@ -112,6 +130,9 @@
         "Destinations": [
           {
             "Description": "Delivers to the packet counter lambda using region-specific ARNs. All ARNs are mapped in the regional stacks (see packet-counter-regional.template.json).",
+            "Arguments": {
+              "TenantIdExpression": "[0:4]"
+            },
             "Role": {
               "Arn": {
                 "Fn::GetAtt": [
@@ -125,6 +146,9 @@
               "TimeoutInSeconds": 0.1
             },
             "MetricsEnabled": true,
+            "LogGroupName": {
+              "Ref": "DestinationLogs"
+            },
             "DestinationArn": {}
           }
         ]

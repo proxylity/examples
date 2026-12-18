@@ -1,18 +1,14 @@
-FROM public.ecr.aws/lambda/provided:al2
+FROM public.ecr.aws/lambda/provided:al2023
 
 # Install build tools
-RUN yum install -y \
+RUN dnf install -y \
     gcc-c++ \
     make \
-    cmake3 \
+    cmake \
     libcurl-devel \
     git \
     tar \
     zip \
     unzip \
     wget
-
-# Create symbolic link for cmake
-RUN ln -s /usr/bin/cmake3 /usr/bin/cmake
-
 WORKDIR /build

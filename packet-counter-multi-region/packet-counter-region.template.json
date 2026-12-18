@@ -32,6 +32,9 @@
         "MemorySize": 1024,
         "Timeout": 10,
         "Runtime": "nodejs24.x",
+        "TenancyConfig": {
+          "TenantIsolationMode": "PER_TENANT"
+        },
         "InlineCode": {
           "Fn::Join": [
             "\n",

@@ -32,6 +32,10 @@
         "MemorySize": 1024,
         "Timeout": 10,
         "Runtime": "nodejs24.x",
+        "TenancyConfig": {
+          "TenantIsolationMode": "PER_TENANT"
+        },
+        "InlineCode": {
           "Fn::Join": [
             "\n",
             [
@@ -113,11 +117,29 @@
                     "cloudwatch:PutMetricData"
                   ],
                   "Resource": "*"
+                },
+                {
+                  "Sid": "AllowLogsPutLogEvents",
+                  "Effect": "Allow",
+                  "Action": [
+                    "logs:CreateLogStream",
+                    "logs:PutLogEvents"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "${DestinationLogs.Arn}:*"
+                  }
                 }
               ]
             }
           }
         ]
+      }
+    },
+    "DestinationLogs": {
+      "Type": "AWS::Logs::LogGroup",
+      "Properties": {
+        "LogGroupName": "/proxylity/udp-listeners/packet-counter",
+        "RetentionInDays": 14
       }
     },
     "UdpListener": {
@@ -152,6 +174,9 @@
         "Destinations": [
           {
             "Description": "Delivers to the packet counter lambda, which returns a single response to each distinct client IP address.",
+            "Arguments": {
+              "TenantIdExpression": "[0:4]"
+            },
             "Role": {
               "Arn": {
                 "Fn::GetAtt": [
@@ -165,6 +190,9 @@
               "TimeoutInSeconds": 1
             },
             "MetricsEnabled": true,
+            "LogGroupName": {
+              "Ref": "DestinationLogs"
+            },
             "DestinationArn": {
               "Fn::GetAtt": [
                 "PacketCounterLambda",
