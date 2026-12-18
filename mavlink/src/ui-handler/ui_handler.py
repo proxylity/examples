@@ -35,7 +35,9 @@ def _fetch_initial_positions():
         paginator = location_client.get_paginator("list_device_positions")
         for page in paginator.paginate(TrackerName=TRACKER_NAME):
             for entry in page.get("Entries", []):
-                pos = entry.get("Position", [0, 0])  # [lon, lat]
+                pos = entry.get("Position")
+                if not pos or len(pos) < 2:
+                    continue  # skip entries with no position
                 props = entry.get("PositionProperties", {})
                 alt_raw = props.get("alt_mm")
                 vel_raw = props.get("vel_cms")
@@ -43,8 +45,8 @@ def _fetch_initial_positions():
                 sample_time = entry.get("SampleTime")
                 positions.append({
                     "deviceId": entry.get("DeviceId", ""),
-                    "lat": pos[1] if len(pos) > 1 else 0,
-                    "lon": pos[0] if len(pos) > 0 else 0,
+                    "lat": pos[1],
+                    "lon": pos[0],
                     "alt": float(alt_raw) / 1000.0 if alt_raw is not None else None,
                     "vel": float(vel_raw) / 100.0 if vel_raw is not None else None,
                     "sats": int(sats_raw) if sats_raw is not None else None,
@@ -297,7 +299,8 @@ html,body{height:100%;font-family:var(--font);background:var(--bg-dark);color:va
       sourceId: 'trail-' + deviceId, layerId: 'trail-layer-' + deviceId
     };
     droneState[deviceId] = drone;
-    if (map.loaded()) addTrail(drone); else map.on('load', function() { addTrail(drone); });
+    // Defer addTrail to avoid calling addSource during MapLibre render cycle
+    setTimeout(function() { addTrail(drone); }, 0);
     updateLegend();
     return drone;
   }
@@ -306,9 +309,11 @@ html,body{height:100%;font-family:var(--font);background:var(--bg-dark);color:va
     if (map.getSource(drone.sourceId)) return;
     map.addSource(drone.sourceId, { type: 'geojson',
       data: { type: 'Feature', geometry: { type: 'LineString', coordinates: [] } } });
-    map.addLayer({ id: drone.layerId, type: 'line', source: drone.sourceId,
+    // Insert trail below drone dots so lines don't cover the markers
+    map.addLayer({ id: drone.layerId, type: 'line', source: drone.sourceId, beforeId: 'drone-circles',
       layout: { 'line-join': 'round', 'line-cap': 'round' },
       paint: { 'line-color': drone.color, 'line-width': 2.5, 'line-opacity': 0.6 } });
+    updateTrail(drone);
   }
 
   function updateTrail(drone) {
@@ -335,6 +340,8 @@ html,body{height:100%;font-family:var(--font);background:var(--bg-dark);color:va
   }
 
   function updateDrone(data) {
+    // Ignore (0,0), which indicates a missing GPS fix.
+    if (data.lat === 0 && data.lon === 0) return;
     var drone = ensureDrone(data.deviceId);
     drone.lastData = data;
     drone.positions.push({ lat: data.lat, lon: data.lon });
@@ -387,7 +394,13 @@ html,body{height:100%;font-family:var(--font);background:var(--bg-dark);color:va
       setStatus('No drones found yet -- waiting for data...', 'warning');
       return;
     }
-    INITIAL_POSITIONS.forEach(function(p) { updateDrone(p); });
+    // Use initial positions only to place markers -- don't add to trail.
+    // Tracker positions can be stale/inaccurate; trails build from live data only.
+    INITIAL_POSITIONS.forEach(function(p) {
+      var drone = ensureDrone(p.deviceId);
+      drone.lastData = p;
+    });
+    updateDroneSource();
     setStatus('Loaded ' + INITIAL_POSITIONS.length + ' drone(s) from history', 'active');
     statusRight.textContent = fmtTime(new Date());
   }

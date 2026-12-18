@@ -334,7 +334,10 @@ def main():
     center_lat, center_lon = args.center
     num_drones = args.drones
     radius_m = args.radius
-    dest = (args.domain, args.port)
+
+    # Resolve hostname to IP once at startup to avoid per-sendto() DNS lookups
+    resolved_ip = socket.getaddrinfo(args.domain, args.port, socket.AF_INET, socket.SOCK_DGRAM)[0][4][0]
+    dest = (resolved_ip, args.port)
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 
@@ -349,7 +352,7 @@ def main():
     print("=" * 78)
     print("MAVLink v2 Flight Simulator")
     print("=" * 78)
-    print("  Target  : {}:{}".format(dest[0], dest[1]))
+    print("  Target  : {}:{} (resolved from {})".format(dest[0], dest[1], args.domain))
     print("  Drones  : {}".format(num_drones))
     print("  Center  : {:.4f}, {:.4f}".format(center_lat, center_lon))
     print("  Radius  : {:.0f} m".format(radius_m))
