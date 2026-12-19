@@ -1,0 +1,218 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Transform": "AWS::Serverless-2016-10-31",
+  "Description": "SAM template for container-based Lambda with AoT executable for use with Proxylity UDP Gateway as a destination.",
+  "Parameters": {
+    "ValkeyConnectionString": {
+      "Type": "String",
+      "Description": "Connection string for Valkey service (required)."
+    },
+    "InputQueueArn": {
+      "Type": "String",
+      "Description": "ARN of the SQS queue containing client input."
+    },
+    "SqsEndpointDnsName": {
+      "Type": "String",
+      "Description": "Private DNS name of the SQS VPC interface endpoint."
+    },
+    "LambdaExecutionRole": {
+      "Type": "String",
+      "Description": "IAM Role ARN for Lambda execution (default role will be created if not provided). Modify 'Policy' resource to add permissions as required.",
+      "Default": ""
+    },
+    "VpcSubnetIds": {
+      "Type": "CommaDelimitedList",
+      "Description": "Comma-delimited list of VPC subnet IDs for Lambda function. Leave empty to run Lambda outside VPC.",
+      "Default": ""
+    },
+    "VpcSecurityGroupIds": {
+      "Type": "CommaDelimitedList",
+      "Description": "Comma-delimited list of VPC security group IDs for Lambda function. Leave empty to run Lambda outside VPC.",
+      "Default": ""
+    }
+  },
+  "Conditions": {
+    "CreateDefaultLambdaRole": {
+      "Fn::Equals": [
+        {
+          "Ref": "LambdaExecutionRole"
+        },
+        ""
+      ]
+    },
+    "UseVpcConfig": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Fn::Join": [
+                "",
+                {
+                  "Ref": "VpcSubnetIds"
+                }
+              ]
+            },
+            ""
+          ]
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "Function": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "MemorySize": 1024,
+        "Timeout": 315,
+        "Runtime": "provided.al2023",
+        "CodeUri": "./",
+        "Handler": "bootstrap",
+        "Environment": {
+          "Variables": {
+            "VALKEY_CONNECTION_STRING": {
+              "Ref": "ValkeyConnectionString"
+            },
+            "SQS_ENDPOINT_DNS_NAME": {
+              "Ref": "SqsEndpointDnsName"
+            }
+          }
+        },
+        "Role": {
+          "Fn::If": [
+            "CreateDefaultLambdaRole",
+            {
+              "Fn::GetAtt": [
+                "LambdaExecutionRoleDefault",
+                "Arn"
+              ]
+            },
+            {
+              "Ref": "LambdaExecutionRole"
+            }
+          ]
+        },
+        "VpcConfig": {
+          "Fn::If": [
+            "UseVpcConfig",
+            {
+              "SubnetIds": {
+                "Ref": "VpcSubnetIds"
+              },
+              "SecurityGroupIds": {
+                "Ref": "VpcSecurityGroupIds"
+              }
+            },
+            {
+              "Ref": "AWS::NoValue"
+            }
+          ]
+        }
+      },
+      "Metadata": {
+        "BuildMethod": "makefile"
+      }
+    },
+    "LambdaExecutionRoleDefault": {
+      "Type": "AWS::IAM::Role",
+      "Condition": "CreateDefaultLambdaRole",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": [
+                  "lambda.amazonaws.com"
+                ]
+              },
+              "Action": [
+                "sts:AssumeRole"
+              ]
+            }
+          ]
+        },
+        "ManagedPolicyArns": [
+          {
+            "Fn::Sub": "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+          },
+          {
+            "Fn::If": [
+              "UseVpcConfig",
+              {
+                "Fn::Sub": "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
+              },
+              {
+                "Ref": "AWS::NoValue"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "Policy": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "PolicyName": "Policy",
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Sid": "CloudWatchLogs",
+              "Effect": "Allow",
+              "Action": [
+                "logs:CreateLogGroup",
+                "logs:CreateLogStream",
+                "logs:PutLogEvents"
+              ],
+              "Resource": "*"
+            },
+            {
+              "Sid": "AllowSqsReceiveMessage",
+              "Effect": "Allow",
+              "Action": [
+                "sqs:ReceiveMessage",
+                "sqs:DeleteMessage",
+                "sqs:DeleteMessageBatch",
+                "sqs:GetQueueAttributes"
+              ],
+              "Resource": {
+                "Ref": "InputQueueArn"
+              }
+            }
+          ]
+        },
+        "Roles": [
+          {
+            "Fn::If": [
+              "CreateDefaultLambdaRole",
+              {
+                "Ref": "LambdaExecutionRoleDefault"
+              },
+              {
+                "Ref": "LambdaExecutionRole"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "Outputs": {
+    "FunctionArn": {
+      "Description": "ARN of the destination Lambda function.",
+      "Value": {
+        "Fn::GetAtt": [
+          "Function",
+          "Arn"
+        ]
+      }
+    },
+    "FunctionPolicy": {
+      "Description": "Name of the IAM Policy attached to the Lambda execution role for 'Function'.",
+      "Value": {
+        "Ref": "Policy"
+      }
+    }
+  }
+}

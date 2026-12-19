@@ -1,0 +1,491 @@
+using System.Collections.Concurrent;
+using System.Buffers.Binary;
+using Amazon.Lambda.Core;
+using Microsoft.Xna.Framework;
+using nkast.Aether.Physics2D.Dynamics;
+using Valkey.Glide;
+
+namespace game_loop;
+
+public class Function
+{
+    static readonly string VALKEY_CONNECTION_STRING = Environment.GetEnvironmentVariable(nameof(VALKEY_CONNECTION_STRING))
+        ?? throw new InvalidOperationException($"{nameof(VALKEY_CONNECTION_STRING)} environment variable is not set");
+    static readonly string SQS_ENDPOINT_DNS_NAME = Environment.GetEnvironmentVariable(nameof(SQS_ENDPOINT_DNS_NAME))
+        ?? throw new InvalidOperationException($"{nameof(SQS_ENDPOINT_DNS_NAME)} environment variable is not set");
+    const double FRAME_MS = 1000.0 / 60.0;
+    const int MAX_EXCEPTIONS_LOGGED = 10;
+
+    public static async Task<System.Text.Json.Nodes.JsonObject> FunctionHandler(System.Text.Json.Nodes.JsonObject request, ILambdaContext context)
+    {
+        // Each game has a unique ID
+        var gameId = request["gameId"]?.GetValue<uint>() ?? throw new ArgumentException("gameId (uint) is required in request");
+        var queueUrl = request["sqsQueueUrl"]?.GetValue<string>() ?? throw new ArgumentException("sqsQueueUrl is required in request");
+        var player_tokens = request["players"]?.AsArray().Select(n => n?.AsObject() ?? []).Select(p =>
+                p.TryGetPropertyValue("token", out var token_node) && token_node != null ? token_node.GetValue<string>()
+                ?? throw new ArgumentException("player token value (uint) is required") : throw new ArgumentException("player token is required"))
+            .Select(Convert.FromBase64String)
+            .ToArray()
+            ?? throw new ArgumentException("players array (objects) is required in request");
+
+        context.Logger.LogLine($"Starting game {gameId} with {player_tokens.Length} players. Game will run for {GameState.GAME_DURATION_SECONDS} seconds.");
+
+        // Game runs for 5 minutes (300 seconds) plus a little extra time for cleanup
+        var cts = new CancellationTokenSource(TimeSpan.FromSeconds(GameState.GAME_DURATION_SECONDS + 10));
+
+        // Set up SQS client to poll for messages
+        var sqs = new Amazon.SQS.AmazonSQSClient(new Amazon.SQS.AmazonSQSConfig
+        {
+            ServiceURL = $"https://{SQS_ENDPOINT_DNS_NAME}"
+        });
+
+        // Set up ValKey client to store game state
+        var connection = await ConnectionMultiplexer.ConnectAsync(VALKEY_CONNECTION_STRING);
+        var valkey = connection.GetDatabase();
+
+        // Game state will be serialized to valkey on each frame
+        var game_state = new GameState(gameId, [], [], [], [], 0);
+
+        // Initialize a headless World
+        var world = new World(new Vector2(0, 0)); // Top-down, no gravity
+        InitializeWorld(world, game_state, player_tokens);
+        InitializeCollisionHandlers(world, game_state);
+
+        context.Logger.LogInformation("World is initialized. Starting input loop and game loop.");
+
+        // Run the SQS input polling in it's own loop and add events to a queue for the game loop to consume.
+        var input_queue = new System.Collections.Concurrent.BlockingCollection<List<InputRecord>>(1);
+
+        // Run concurrent loops for input polling and game loop
+        var input_loop = InputLoopAsync(input_queue, sqs, queueUrl, context.Logger, cts.Token);
+        var game_loop = RunGameLoop(input_queue, game_state, world, valkey, context.Logger, cts.Token);
+
+        // if either loop ends, we're done
+        await Task.WhenAny(game_loop, input_loop);
+        context.Logger.LogInformation("Game or input loop has ended. Cancelling and cleaning up.");
+
+        // End the remaining loops
+        cts.Cancel();
+        await Task.WhenAll(game_loop, input_loop);
+
+        if (game_state.status == GameStatus.InProgress)
+        {
+            game_state.status = GameStatus.Ended;
+            var finalState = game_state.UpdateBuffer();
+            await valkey.StringSetAsync($"game_state:{game_state.gameId}", finalState, TimeSpan.FromMinutes(10));
+        }
+
+        var status = $"Game over at {DateTime.UtcNow} with {context.RemainingTime} remaining for execution. Players: " +
+            string.Join(", ", game_state.players.Values.Select(p => $"Player {p.id}: Score {p.score}, Lived Until {p.livedUntilMillis}ms"));
+        context.Logger.LogInformation(status);
+
+        return new System.Text.Json.Nodes.JsonObject
+        {
+            ["status"] = status
+        };
+    }
+
+    private static async Task RunGameLoop(BlockingCollection<List<InputRecord>> input_queue, GameState game_state, World world, IDatabase valkey, Amazon.Lambda.Core.ILambdaLogger logger, CancellationToken token)
+    {
+        logger.LogInformation("Starting game loop.");
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        long frame_number = 0;
+        int exceptions = 0;
+        while (!token.IsCancellationRequested)
+        {
+            if (frame_number % 60 == 0)
+            {
+                logger.LogInformation($"Game loop at {game_state.currentMillis}ms, frame {frame_number}.");
+            }
+            try {
+                if (input_queue.TryTake(out var input_batch, 1, token)){
+                    logger.LogInformation($"Applying {input_batch.Count} input events to game state.");
+                    game_state.ApplyPlayerInputs(input_batch, world);
+                }
+
+                // Limit speed to 20f and shots per player to 4, remove oldest if necessary
+                game_state.LimitPlayerSpeed(GameState.MAX_PLAYER_SPEED);
+                foreach (var shot in game_state.LimitShots(GameState.MAX_SHOTS_PER_PLAYER, GameState.MAX_SHOT_AGE_MILLIS))
+                {
+                    world.RemoveBody(shot.body);
+                }
+
+                // Step the physics world. Remove any bodies that collided and were marked for removal.
+                game_state.deferred.Clear();
+                world.Step(1f / 60f);
+                game_state.ApplyDeferred();
+                world.WrapCoordinates(new Vector2(0, 0), new Vector2(GameState.WORLD_WIDTH, GameState.WORLD_HEIGHT)); // wrap around edges
+                game_state.currentMillis = (uint)timer.Elapsed.TotalMilliseconds;
+
+                // Check for end of game conditions
+                var players_alive = game_state.players.Count(b => b.Value.livedUntilMillis > game_state.currentMillis);
+                var human_players = game_state.players.Count(b => b.Value.token.Length > 0);
+                if (players_alive == 0 || (human_players > 1 && players_alive < 2))
+                {
+                    game_state.status = GameStatus.Ended;
+                    if (players_alive == 1)
+                    {
+                        game_state.status = GameStatus.EndedWithWinner;
+                    }
+                    logger.LogInformation("Game over - setting status to {0}.", game_state.status);
+                }
+
+                // Capture the game state and store it in ValKey
+                var payload = game_state.UpdateBuffer();
+                await valkey.StringSetAsync($"game_state:{game_state.gameId}", payload, TimeSpan.FromMinutes(10));
+
+                // break the loop if game has ended
+                if (game_state.status >= GameStatus.Ended)
+                {
+                    logger.LogInformation("Game over - one or fewer players remain.");
+                    break;
+                }
+
+                // Maintain a steady 60fps
+                frame_number++;
+                var target_time = TimeSpan.FromMilliseconds(frame_number * FRAME_MS);
+                var delay = target_time - timer.Elapsed;
+                if (delay > TimeSpan.Zero)
+                {
+                    await Task.Delay(delay, token);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                logger.LogInformation("Game loop canceled.");
+                break;
+            }
+            catch (Exception ex)
+            {
+                logger.LogInformation("Exception in game loop: {0}", ex.ToString());
+                if (exceptions++ >= MAX_EXCEPTIONS_LOGGED)
+                {
+                    logger.LogInformation("Maximum exception count reached in game loop, ending.");
+                    break;
+                }
+            }
+        }
+        logger.LogInformation("Game loop has ended.");
+   }
+
+    private static async Task InputLoopAsync(System.Collections.Concurrent.BlockingCollection<List<InputRecord>> input_queue, Amazon.SQS.AmazonSQSClient sqs, string queueUrl, Amazon.Lambda.Core.ILambdaLogger logger, CancellationToken token)
+    {
+        logger.LogInformation("Starting input loop.");
+        var lastInput = DateTime.UtcNow;
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                // Poll for client input state messages from the queue, and delete them immediately (in the background)
+                var response = await sqs.ReceiveMessageAsync(new Amazon.SQS.Model.ReceiveMessageRequest
+                {
+                    QueueUrl = queueUrl,
+                    MaxNumberOfMessages = 10,
+                    WaitTimeSeconds = 1
+                }, token);
+                if (response.Messages?.Count > 0)
+                {
+                    logger.LogInformation($"Received {response.Messages.Count} input messages from SQS. Deleting...");
+                    lastInput = DateTime.UtcNow;
+                    _ = sqs.DeleteMessageBatchAsync(new()
+                    {
+                        QueueUrl = queueUrl,
+                        Entries = [.. response.Messages.Select(m => new Amazon.SQS.Model.DeleteMessageBatchRequestEntry
+                        {
+                            Id = m.MessageId,
+                            ReceiptHandle = m.ReceiptHandle
+                        })]
+                    }, token);
+                    var events = new List<InputRecord>();
+                    foreach (var message in response.Messages)
+                    {
+                        var body = System.Text.Json.JsonDocument.Parse(message.Body).RootElement;
+                        if (body.TryGetProperty("Data", out var data_node) && data_node.ValueKind == System.Text.Json.JsonValueKind.String)
+                        {
+                            var data = Convert.FromBase64String(data_node.GetString()!);
+
+                            if (data.Length != 28)
+                                continue; // invalid input record
+
+                            var gameId = BinaryPrimitives.ReadUInt32LittleEndian(data);
+                            var playerId = data[4];
+
+                            var leftPressed = (data[5] & 0x01) != 0;
+                            var rightPressed = (data[5] & 0x02) != 0;
+                            var thrustPressed = (data[5] & 0x04) != 0;
+                            var shootPressed = (data[5] & 0x08) != 0;
+
+                            // bytes 6-7 are reserved
+
+                            var millis = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(8));
+                            var signature = data[12..28]; // 16 byte signature
+
+                            events.Add(new(
+                                gameId: gameId,
+                                playerId: playerId,
+                                millis: millis,
+                                leftPressed: leftPressed,
+                                rightPressed: rightPressed,
+                                thrustPressed: thrustPressed,
+                                shootPressed: shootPressed,
+                                signature: signature,
+                                payload: data[0..12]
+                            ));
+                        }
+                    }
+                    logger.LogInformation($"Enqueuing {events.Count} input events for game loop.");
+                    input_queue.Add(events, token);
+                } else if ((DateTime.UtcNow - lastInput).TotalSeconds > 30)
+                {
+                    logger.LogInformation("No input messages received for 30 seconds, ending input loop.");
+                    break;
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                logger.LogInformation("Input loop canceled.");
+                break;
+            } catch (Exception ex)
+            {
+                logger.LogInformation("Exception in input loop: {0}", ex.ToString());
+            }
+        }
+        logger.LogInformation("Input loop has ended.");
+    }
+
+    private static void InitializeWorld(World world, GameState game_state, byte[][] player_tokens)
+    {
+        // Create player avatars for each player_token
+        for (byte i = 0; i < player_tokens.Length; i++)
+        {
+            var pos = new Vector2(10 + i * 10, GameState.WORLD_HEIGHT / 2);
+            var body = CreatePlayerBody(world, pos);
+            body.FixtureList[0].CollisionGroup = (short)-(i + 1);
+            Player player = new(i, body, player_tokens[i]) { livedUntilMillis = uint.MaxValue };
+            body.Tag = player;
+            game_state.players[i] = player;
+        }
+        // create npc players if less than PLAYER_COUNT
+        for (byte i = (byte)player_tokens.Length; i < GameState.PLAYERS; i++)
+        {
+            var pos = new Vector2(i * 5, GameState.WORLD_HEIGHT / 2);
+            var body = CreatePlayerBody(world, pos);
+            body.Enabled = false;
+            Player player = new(i, body, []) { livedUntilMillis = 0 }; // npc players never lived (for now)
+            body.Tag = player;
+            game_state.players[i] = player;
+        }
+
+        // Create the initial space rock field, randomly spinning
+        for (byte i = 0; i < GameState.SPACE_ROCKS; i++)
+        {
+            var pos = new Vector2(Random.Shared.Next(0, (int)GameState.WORLD_WIDTH), Random.Shared.Next(0, (int)GameState.WORLD_HEIGHT));
+            var body = world.CreateRectangle(4f, 4f, 1f, pos, 0, BodyType.Dynamic);
+            body.AngularVelocity = (float)(Random.Shared.NextDouble() * 2 - 1); // Random spin
+            var heading = (float)(Random.Shared.NextDouble() * Math.Tau);
+            var speed = (float)(2 + Random.Shared.NextDouble() * 3);
+            body.LinearVelocity = new Vector2(MathF.Cos(heading), MathF.Sin(heading)) * speed;
+            SpaceRock spaceRock = new(i, body, 4f);
+            body.Tag = spaceRock;
+            game_state.spaceRocks[i] = spaceRock;
+        }
+    }
+
+    private static Body CreatePlayerBody(World world, Vector2 position)
+    {
+        var body = world.CreateRectangle(3f, 2f, 1f, position, 0, BodyType.Dynamic);
+        body.Remove(body.FixtureList[0]);
+        body.CreateFixture(new nkast.Aether.Physics2D.Collision.Shapes.PolygonShape(
+            [
+                new Vector2(1.8f, 0f),
+                new Vector2(-1.2f, -1f),
+                new Vector2(-1.2f, 1f)
+            ],
+            1f));
+        return body;
+    }
+
+    private static void InitializeCollisionHandlers(World world, GameState game_state)
+    {
+        // setup collision callbacks. Before stepping the world the list of objects to
+        // remove should be cleared, then checked after stepping the world.
+        world.ContactManager.BeginContact += (contact) =>
+        {
+            var bodyA = contact.FixtureA.Body;
+            var bodyB = contact.FixtureB.Body;
+
+            // Simple collision handling logic (e.g., destroy shots on impact)
+            switch (bodyA.Tag, bodyB.Tag)
+            {
+                case (Player a, Player b):
+                    {
+                        game_state.deferred.Add(() =>
+                        {
+                            if (game_state.Remove(a))
+                            {
+                                world.RemoveBody(a.body);
+                                b.score += 1;
+                            }
+
+                            if (game_state.Remove(b))
+                            {
+                                world.RemoveBody(b.body);
+                                a.score += 1;
+                            }
+                        });
+                        return true;
+                    }
+                case (SpaceRock a, SpaceRock b):
+                    {
+                        return false; // no collision effect
+                    }
+                case (Shot a, Shot b):
+                    {
+                        game_state.deferred.Add(() =>
+                        {
+                            if (game_state.Remove(a))
+                            {
+                                world.RemoveBody(a.body);
+                            }
+
+                            if (game_state.Remove(b))
+                            {
+                                world.RemoveBody(b.body);
+                            }
+                        });
+                        return true;
+                    }
+                case (Player a, Shot b):
+                    {
+                        game_state.deferred.Add(() =>
+                        {
+                            var scored = game_state.Remove(b);
+                            if (scored)
+                            {
+                                world.RemoveBody(b.body);
+                            }
+                            if (scored && game_state.Remove(a))
+                            {
+                                world.RemoveBody(a.body);
+                                b.player.score += 1;
+                            }
+                        });
+                        return true;
+                    }
+                case (Shot a, Player b):
+                    {
+                        game_state.deferred.Add(() =>
+                        {
+                            var scored = game_state.Remove(a);
+                            if (scored)
+                            {
+                                world.RemoveBody(a.body);
+                            }
+                            if (scored && game_state.Remove(b))
+                            {
+                                world.RemoveBody(b.body);
+                                a.player.score += 1;
+                            }
+                        });
+                        return true;
+                    }
+                case (SpaceRock a, Shot b):
+                    {
+                        game_state.deferred.Add(() =>
+                        {
+                            var shotRemoved = game_state.Remove(b);
+                            if (shotRemoved)
+                            {
+                                world.RemoveBody(b.body);
+                            }
+                            if (shotRemoved && game_state.Remove(a))
+                            {
+                                SplitSpaceRock(world, game_state, a);
+                                b.player.score += 1;
+                            }
+                        });
+                        return true;
+                    }
+                case (Shot a, SpaceRock b):
+                    {
+                        game_state.deferred.Add(() =>
+                        {
+                            var shotRemoved = game_state.Remove(a);
+                            if (shotRemoved)
+                            {
+                                world.RemoveBody(a.body);
+                            }
+                            if (shotRemoved && game_state.Remove(b))
+                            {
+                                SplitSpaceRock(world, game_state, b);
+                                a.player.score += 1;
+                            }
+                        });
+                        return true;
+                    }
+                case (SpaceRock a, Player b):
+                    {
+                        game_state.deferred.Add(() =>
+                        {
+                            if (game_state.Remove(b))
+                            {
+                                world.RemoveBody(b.body);
+                            }
+                        });
+                        return true;
+                    }
+                case (Player a, SpaceRock b):
+                    {
+                        game_state.deferred.Add(() =>
+                        {
+                            if (game_state.Remove(a))
+                            {
+                                world.RemoveBody(a.body);
+                            }
+                        });
+                        return true;
+                    }
+                default: return false; // default is no collision effect, but does that matter?
+            }
+            ;
+        };
+    }
+
+    private static void SplitSpaceRock(World world, GameState gameState, SpaceRock spaceRock)
+    {
+        world.RemoveBody(spaceRock.body);
+        var childSize = spaceRock.size * 0.5f;
+        if (childSize < GameState.MIN_SPACE_ROCK_SIZE || gameState.spaceRocks.Count + 2 > GameState.MAX_SPACE_ROCKS)
+        {
+            return;
+        }
+
+        var perpendicular = new Vector2(-spaceRock.body.LinearVelocity.Y, spaceRock.body.LinearVelocity.X);
+        if (perpendicular.LengthSquared() > 0)
+        {
+            perpendicular = Vector2.Normalize(perpendicular);
+        }
+        else
+        {
+            perpendicular = Vector2.UnitY;
+        }
+
+        for (var direction = -1; direction <= 1; direction += 2)
+        {
+            var id = Enumerable.Range(0, GameState.MAX_SPACE_ROCKS)
+                .Select(i => (byte)i)
+                .First(candidate => !gameState.spaceRocks.ContainsKey(candidate));
+            var angle = (float)(Random.Shared.NextDouble() * Math.Tau);
+            var velocityDelta = new Vector2(MathF.Cos(angle), MathF.Sin(angle))
+                * (float)(1 + Random.Shared.NextDouble() * 2);
+            var offset = perpendicular * direction * childSize * 0.75f;
+            var body = world.CreateRectangle(childSize, childSize, 1f, spaceRock.body.Position + offset, spaceRock.body.Rotation, BodyType.Dynamic);
+            body.LinearVelocity = spaceRock.body.LinearVelocity + velocityDelta * direction;
+            body.AngularVelocity = spaceRock.body.AngularVelocity
+                + (float)(Random.Shared.NextDouble() * 2 - 1);
+            var child = new SpaceRock(id, body, childSize);
+            body.Tag = child;
+            gameState.spaceRocks[id] = child;
+        }
+    }
+}

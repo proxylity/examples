@@ -1,0 +1,53 @@
+namespace game_loop;
+
+public record struct InputRecord(uint gameId, byte playerId, uint millis, bool leftPressed, bool rightPressed, bool thrustPressed, bool shootPressed, byte[] signature, byte[] payload);
+public record class Player(byte id, nkast.Aether.Physics2D.Dynamics.Body body, byte[] token)
+{
+    public int score = 0;
+    public uint livedUntilMillis;
+    public uint lastInputMillis;
+};
+public record struct SpaceRock(byte id, nkast.Aether.Physics2D.Dynamics.Body body, float size);
+public record struct Shot(byte id, nkast.Aether.Physics2D.Dynamics.Body body, uint firedAtMillis)
+{
+    public required Player player;
+};
+
+public enum GameStatus : byte
+{
+    WaitingForPlayers = 0,
+    InProgress = 1,
+    Ended = 8,
+    EndedWithWinner = 9,
+    EndedWithError = 10
+}
+
+public record struct GameState(uint gameId, Dictionary<byte, Player> players, Dictionary<byte, SpaceRock> spaceRocks, List<Shot> shots, List<Action> deferred, uint currentMillis)
+{
+    public GameStatus status = GameStatus.InProgress;
+
+    public const int GAME_DURATION_SECONDS = 300;
+    public const float WORLD_HEIGHT = 100f;
+    public const float WORLD_WIDTH = 100f;
+
+    public const int PLAYERS = 10;
+    public const int SPACE_ROCKS = 10;
+    public const int MAX_SPACE_ROCKS = 26;
+    public const float MIN_SPACE_ROCK_SIZE = 1f;
+    public const int MAX_SHOTS_PER_PLAYER = 4;
+    public const int MAX_SHOT_AGE_MILLIS = 3000;
+    public const int MAX_SHOTS = PLAYERS * MAX_SHOTS_PER_PLAYER;
+
+    public const float MAX_PLAYER_SPEED = 20f;
+    public const float ROTATION_STEP = MathF.PI / 45f; // 4 degrees per input
+    public const float THRUST_FORCE = 14f;
+
+    public const int PLAYER_RECORD_SIZE = 30; // x(4) y(4) rotation(4) vx(4) vy(4) score(2), livedUntilMillis(4), lastInputMillis(4)
+    public const int SPACE_ROCK_RECORD_SIZE = 16; // x(4) y(4) rotation(4) size(4)
+    public const int SHOT_RECORD_SIZE = 18; // x(4) y(4) vx(4) vy(4) player(1), reserved(1)
+    public const int HEADER_SIZE = 8; // message type(1) player count(1) space rock count(1) shot count(1) currentMillis(4)
+
+    public const int FRAME_BUFFER_SIZE = PLAYERS * PLAYER_RECORD_SIZE + MAX_SPACE_ROCKS * SPACE_ROCK_RECORD_SIZE + MAX_SHOTS * SHOT_RECORD_SIZE + HEADER_SIZE;
+
+    public byte[] buffer = new byte[FRAME_BUFFER_SIZE]; // holds serialized game state
+}

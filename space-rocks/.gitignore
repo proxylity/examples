@@ -1,0 +1,5 @@
+outputs.json
+samconfig.toml
+**/samconfig.toml
+.aws-sam/
+publish/

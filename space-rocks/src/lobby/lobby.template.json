@@ -1,0 +1,81 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Transform": "AWS::Serverless-2016-10-31",
+  "Parameters": {
+    "LobbyTableName": { "Type": "String" },
+    "LobbyTableArn": { "Type": "String" },
+    "GameLoopArn": { "Type": "String" },
+    "GameQueueUrl": { "Type": "String" }
+  },
+  "Resources": {
+    "Function": {
+      "Type": "AWS::Serverless::Function",
+      "Properties": {
+        "MemorySize": 512,
+        "Timeout": 15,
+        "Runtime": "provided.al2023",
+        "CodeUri": "./",
+        "Handler": "bootstrap",
+        "Environment": {
+          "Variables": {
+            "LOBBY_TABLE_NAME": { "Ref": "LobbyTableName" },
+            "GAME_LOOP_ARN": { "Ref": "GameLoopArn" },
+            "GAME_QUEUE_URL": { "Ref": "GameQueueUrl" }
+          }
+        },
+        "Role": { "Fn::GetAtt": [ "Role", "Arn" ] }
+      },
+      "Metadata": { "BuildMethod": "makefile" }
+    },
+    "Role": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "Service": "lambda.amazonaws.com" },
+            "Action": "sts:AssumeRole"
+          }]
+        },
+        "ManagedPolicyArns": [
+          "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
+        ]
+      }
+    },
+    "Policy": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "PolicyName": "LobbyAccess",
+        "Roles": [ { "Ref": "Role" } ],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Action": [
+                "dynamodb:GetItem",
+                "dynamodb:PutItem",
+                "dynamodb:UpdateItem",
+                "dynamodb:DeleteItem",
+                "dynamodb:Scan",
+                "dynamodb:TransactWriteItems"
+              ],
+              "Resource": { "Ref": "LobbyTableArn" }
+            },
+            {
+              "Effect": "Allow",
+              "Action": "lambda:InvokeFunction",
+              "Resource": { "Ref": "GameLoopArn" }
+            }
+          ]
+        }
+      }
+    }
+  },
+  "Outputs": {
+    "FunctionArn": {
+      "Value": { "Fn::GetAtt": [ "Function", "Arn" ] }
+    }
+  }
+}

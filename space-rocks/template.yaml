@@ -1,0 +1,220 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Single-room serverless Space Rocks proof of concept.
+
+Parameters:
+  ClientCidrToAllow:
+    Type: String
+    Default: 0.0.0.0/0
+  ValkeyConnectionString:
+    Type: String
+    NoEcho: true
+    Description: ElastiCache/Valkey endpoint in host:port,ssl=true format.
+  VpcSubnetIds:
+    Type: CommaDelimitedList
+    Description: VPC subnet IDs that can reach the Valkey cache. Leave empty only for a publicly reachable cache.
+    Default: ""
+  VpcSecurityGroupIds:
+    Type: CommaDelimitedList
+    Description: Lambda security group IDs that can reach the Valkey cache.
+    Default: ""
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC containing the Valkey cache subnets.
+  VpcCidr:
+    Type: String
+    Description: CIDR block of the cache VPC.
+
+Mappings:
+  ProxylityConfig:
+    Fn::Transform:
+      Name: AWS::Include
+      Parameters:
+        Location: !Sub s3://proxylity-config-${AWS::Region}/${AWS::AccountId}/customer-config.json
+
+Resources:
+  GameInputQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 60
+      MessageRetentionPeriod: 300
+
+  SqsEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: HTTPS access to the private SQS endpoint for Space Rocks Lambdas
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+
+  SqsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: false
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.sqs
+      VpcId: !Ref VpcId
+      SubnetIds: !Ref VpcSubnetIds
+      SecurityGroupIds:
+        - !Ref SqsEndpointSecurityGroup
+
+  GameLoop:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ./src/game-loop/game-loop.template.json
+      Parameters:
+        ValkeyConnectionString: !Ref ValkeyConnectionString
+        InputQueueArn: !GetAtt GameInputQueue.Arn
+        VpcSubnetIds: !Join [",", !Ref VpcSubnetIds]
+        VpcSecurityGroupIds: !Join [",", !Ref VpcSecurityGroupIds]
+        SqsEndpointDnsName: !Select [1, !Split [":", !Select [0, !GetAtt SqsVpcEndpoint.DnsEntries]]]
+
+  GameResponder:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ./src/game-responder/game-responder.template.json
+      Parameters:
+        ValkeyConnectionString: !Ref ValkeyConnectionString
+        VpcSubnetIds: !Join [",", !Ref VpcSubnetIds]
+        VpcSecurityGroupIds: !Join [",", !Ref VpcSecurityGroupIds]
+
+  LobbyTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: ClientId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: ClientId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ExpiresAt
+        Enabled: true
+
+  LobbyFunction:
+    Type: AWS::Serverless::Application
+    Properties:
+      Location: ./src/lobby/lobby.template.json
+      Parameters:
+        LobbyTableName: !Ref LobbyTable
+        LobbyTableArn: !GetAtt LobbyTable.Arn
+        GameLoopArn: !GetAtt GameLoop.Outputs.FunctionArn
+        GameQueueUrl: !Ref GameInputQueue
+
+  DestinationLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /proxylity/udp-listeners/${AWS::StackName}
+      RetentionInDays: 7
+
+  DestinationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !FindInMap [ProxylityConfig, !Ref AWS::Region, ServiceRole]
+            Action: sts:AssumeRole
+
+  DestinationPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub ${AWS::StackName}-destinations
+      Roles:
+        - !Ref DestinationRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource:
+              - !GetAtt GameResponder.Outputs.FunctionArn
+              - !GetAtt LobbyFunction.Outputs.FunctionArn
+          - Effect: Allow
+            Action:
+              - sqs:GetQueueUrl
+              - sqs:SendMessage
+            Resource: !GetAtt GameInputQueue.Arn
+          - Effect: Allow
+            Action: cloudwatch:PutMetricData
+            Resource: "*"
+          - Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+            Resource: !Sub ${DestinationLogs.Arn}:*
+
+  GameListener:
+    Type: Custom::ProxylityUdpGatewayListener
+    Properties:
+      ServiceToken: !FindInMap [ProxylityConfig, !Ref AWS::Region, ServiceToken]
+      ApiKey: !FindInMap [ProxylityConfig, Account, ApiKey]
+      Protocols:
+        - udp
+      ClientRestrictions:
+        Networks:
+          - !Ref ClientCidrToAllow
+      Destinations:
+        - Description: Returns the latest game state from the responder Lambda.
+          Role:
+            Arn: !GetAtt DestinationRole.Arn
+          Batching:
+            Count: 10
+            TimeoutInSeconds: 0.015
+          MetricsEnabled: true
+          LogGroupName: !Ref DestinationLogs
+          DestinationArn: !GetAtt GameResponder.Outputs.FunctionArn
+        - Description: Queues client input for the game loop.
+          Role:
+            Arn: !GetAtt DestinationRole.Arn
+          Batching:
+            Count: 10
+            TimeoutInSeconds: 0.015
+          MetricsEnabled: true
+          LogGroupName: !Ref DestinationLogs
+          DestinationArn: !GetAtt GameInputQueue.Arn
+
+  LobbyListener:
+    Type: Custom::ProxylityUdpGatewayListener
+    Properties:
+      ServiceToken: !FindInMap [ProxylityConfig, !Ref AWS::Region, ServiceToken]
+      ApiKey: !FindInMap [ProxylityConfig, Account, ApiKey]
+      Protocols:
+        - udp
+      ClientRestrictions:
+        Networks:
+          - !Ref ClientCidrToAllow
+      Destinations:
+        - Description: Maintains lobby presence and returns game assignments.
+          Role:
+            Arn: !GetAtt DestinationRole.Arn
+          Batching:
+            Count: 10
+            TimeoutInSeconds: 0.015
+          MetricsEnabled: true
+          LogGroupName: !Ref DestinationLogs
+          DestinationArn: !GetAtt LobbyFunction.Outputs.FunctionArn
+
+Outputs:
+  Domain:
+    Value: !Sub ${GameListener.Domain}.proxylity.com
+  Port:
+    Value: !GetAtt GameListener.Port
+  Endpoint:
+    Value: !Sub ${GameListener.Domain}.proxylity.com:${GameListener.Port}
+  GameInputQueueUrl:
+    Value: !Ref GameInputQueue
+  GameLoopFunctionArn:
+    Value: !GetAtt GameLoop.Outputs.FunctionArn
+  ResponderFunctionArn:
+    Value: !GetAtt GameResponder.Outputs.FunctionArn
+  LobbyEndpoint:
+    Value: !Sub ${LobbyListener.Domain}.proxylity.com:${LobbyListener.Port}
+  LobbyFunctionArn:
+    Value: !GetAtt LobbyFunction.Outputs.FunctionArn
