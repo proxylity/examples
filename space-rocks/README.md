@@ -165,6 +165,12 @@ Both values are local client-clock measurements, so they do not require clock
 synchronization with Lambda. `Input` remains `--` until an input has been
 accepted by the game loop.
 
+During play, the client shows score, players alive, remaining rocks, remaining
+time, and both latency values in a compact HUD. A server-authoritative 3-2-1
+countdown freezes physics at game start; after it, thruster and impact particles
+add feedback without changing gameplay. Final placement is shown in a centered
+results overlay before the client returns to the lobby.
+
 ## Lobby observability
 
 To inspect lobby presence and assignments, tail the lobby Lambda log group:

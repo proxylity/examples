@@ -98,6 +98,31 @@ public class Function
                 logger.LogInformation($"Game loop at {game_state.currentMillis}ms, frame {frame_number}.");
             }
             try {
+                game_state.currentMillis = (uint)timer.Elapsed.TotalMilliseconds;
+                if (game_state.status == GameStatus.WaitingForPlayers)
+                {
+                    if (input_queue.TryTake(out _, 1, token))
+                    {
+                        // Inputs sent during the countdown are intentionally discarded.
+                    }
+
+                    if (game_state.currentMillis >= GameState.COUNTDOWN_MILLIS)
+                    {
+                        game_state.status = GameStatus.InProgress;
+                    }
+
+                    var countdownPayload = game_state.UpdateBuffer();
+                    await valkey.StringSetAsync($"game_state:{game_state.gameId}", countdownPayload, TimeSpan.FromMinutes(10));
+                    frame_number++;
+                    var countdownTarget = TimeSpan.FromMilliseconds(frame_number * FRAME_MS);
+                    var countdownDelay = countdownTarget - timer.Elapsed;
+                    if (countdownDelay > TimeSpan.Zero)
+                    {
+                        await Task.Delay(countdownDelay, token);
+                    }
+                    continue;
+                }
+
                 if (input_queue.TryTake(out var input_batch, 1, token)){
                     logger.LogInformation($"Applying {input_batch.Count} input events to game state.");
                     game_state.ApplyPlayerInputs(input_batch, world);
@@ -115,8 +140,6 @@ public class Function
                 world.Step(1f / 60f);
                 game_state.ApplyDeferred();
                 world.WrapCoordinates(new Vector2(0, 0), new Vector2(GameState.WORLD_WIDTH, GameState.WORLD_HEIGHT)); // wrap around edges
-                game_state.currentMillis = (uint)timer.Elapsed.TotalMilliseconds;
-
                 // Check for end of game conditions
                 var players_alive = game_state.players.Count(b => b.Value.livedUntilMillis > game_state.currentMillis);
                 var human_players = game_state.players.Count(b => b.Value.token.Length > 0);
@@ -280,12 +303,12 @@ public class Function
         for (byte i = 0; i < GameState.SPACE_ROCKS; i++)
         {
             var pos = new Vector2(Random.Shared.Next(0, (int)GameState.WORLD_WIDTH), Random.Shared.Next(0, (int)GameState.WORLD_HEIGHT));
-            var body = world.CreateRectangle(4f, 4f, 1f, pos, 0, BodyType.Dynamic);
+            var body = CreateSpaceRockBody(world, i, 4f * GameState.SPACE_ROCK_SCALE, pos, 0);
             body.AngularVelocity = (float)(Random.Shared.NextDouble() * 2 - 1); // Random spin
             var heading = (float)(Random.Shared.NextDouble() * Math.Tau);
             var speed = (float)(2 + Random.Shared.NextDouble() * 3);
             body.LinearVelocity = new Vector2(MathF.Cos(heading), MathF.Sin(heading)) * speed;
-            SpaceRock spaceRock = new(i, body, 4f);
+            SpaceRock spaceRock = new(i, body, 4f * GameState.SPACE_ROCK_SCALE);
             body.Tag = spaceRock;
             game_state.spaceRocks[i] = spaceRock;
         }
@@ -479,7 +502,12 @@ public class Function
             var velocityDelta = new Vector2(MathF.Cos(angle), MathF.Sin(angle))
                 * (float)(1 + Random.Shared.NextDouble() * 2);
             var offset = perpendicular * direction * childSize * 0.75f;
-            var body = world.CreateRectangle(childSize, childSize, 1f, spaceRock.body.Position + offset, spaceRock.body.Rotation, BodyType.Dynamic);
+            var body = CreateSpaceRockBody(
+                world,
+                id,
+                childSize,
+                spaceRock.body.Position + offset,
+                spaceRock.body.Rotation);
             body.LinearVelocity = spaceRock.body.LinearVelocity + velocityDelta * direction;
             body.AngularVelocity = spaceRock.body.AngularVelocity
                 + (float)(Random.Shared.NextDouble() * 2 - 1);
@@ -487,5 +515,35 @@ public class Function
             body.Tag = child;
             gameState.spaceRocks[id] = child;
         }
+    }
+
+    private static Body CreateSpaceRockBody(
+        World world,
+        byte id,
+        float size,
+        Vector2 position,
+        float rotation)
+    {
+        var body = world.CreateRectangle(size, size, 1f, position, rotation, BodyType.Dynamic);
+        body.Remove(body.FixtureList[0]);
+        body.CreateFixture(new nkast.Aether.Physics2D.Collision.Shapes.PolygonShape(
+            SpaceRockVertices(id, size),
+            1f));
+        return body;
+    }
+
+    private static nkast.Aether.Physics2D.Common.Vertices SpaceRockVertices(byte id, float size)
+    {
+        var random = new Random(id * 7919 + 17);
+        var vertices = new nkast.Aether.Physics2D.Common.Vertices();
+        var vertexCount = 7 + random.Next(4);
+        for (var i = 0; i < vertexCount; i++)
+        {
+            var angle = i * MathF.Tau / vertexCount +
+                (float)(random.NextDouble() - 0.5) * MathF.Tau / vertexCount * 0.45f;
+            var radius = size * (0.24f + (float)random.NextDouble() * 0.26f);
+            vertices.Add(new Vector2(MathF.Cos(angle) * radius, MathF.Sin(angle) * radius));
+        }
+        return nkast.Aether.Physics2D.Common.ConvexHull.GiftWrap.GetConvexHull(vertices);
     }
 }

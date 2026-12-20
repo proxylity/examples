@@ -4,12 +4,32 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
+using System.Diagnostics.CodeAnalysis;
 using Microsoft.Xna.Framework;
+using Microsoft.Xna.Framework.Content;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
 using nkast.Aether.Physics2D.Dynamics;
 
 namespace game_client;
+
+struct Particle
+{
+    public Vector2 Position;
+    public Vector2 Velocity;
+    public double LifeSeconds;
+    public Color Color;
+    public float Size;
+
+    public Particle(Vector2 position, Vector2 velocity, double lifeSeconds, Color color, float size)
+    {
+        Position = position;
+        Velocity = velocity;
+        LifeSeconds = lifeSeconds;
+        Color = color;
+        Size = size;
+    }
+}
 
 public class Game1 : Game
 {
@@ -17,15 +37,21 @@ public class Game1 : Game
 
     private readonly System.Collections.Generic.List<nkast.Aether.Physics2D.Dynamics.Body> _playerBodies = [];
     private readonly System.Collections.Generic.List<nkast.Aether.Physics2D.Dynamics.Body> _spaceRockBodies = [];
+    readonly float[] _spaceRockSizes = new float[26];
     private readonly System.Collections.Generic.List<nkast.Aether.Physics2D.Dynamics.Body> _shotBodies = [];
     const float WORLD_WIDTH = 100f;
     const float WORLD_HEIGHT = 100f;
     const float MIN_SHOT_SCREEN_RADIUS = 2.5f;
+    const float SPACE_ROCK_SCALE = 1.4142135f;
 
     private GraphicsDeviceManager _graphics;
     private SpriteBatch _spriteBatch;
 
     private Texture2D _pixelTexture;
+    private SpriteFont _hudFont;
+    readonly List<Particle> _particles = [];
+    readonly List<Vector2> _previousShotPositions = [];
+    int _previousShotCount;
 
     readonly System.Collections.Generic.Queue<byte[]> _receivedStates = [];
     byte[] _localState = [];
@@ -51,9 +77,26 @@ public class Game1 : Game
     double _roundTripMs;
     double _inputToStateMs;
     bool _hasInputLatency;
+    byte _serverStatus;
+    uint _serverMillis;
+    ushort _playerScore;
+    int _alivePlayers;
+    int _spaceRockCount;
+    readonly List<(byte Id, ushort Score, bool Alive)> _playerScores = [];
 
     public Game1(IPEndPoint lobbyEndpoint, IPEndPoint gameEndpoint, byte[] clientId)
     {
+        const string spriteFontReader =
+            "Microsoft.Xna.Framework.Content.SpriteFontReader, MonoGame.Framework, Version=3.8.4.1, Culture=neutral, PublicKeyToken=null";
+        const string texture2DReader =
+            "Microsoft.Xna.Framework.Content.Texture2DReader, MonoGame.Framework, Version=3.8.4.1, Culture=neutral, PublicKeyToken=null";
+        ContentTypeReaderManager.AddTypeCreator(
+            spriteFontReader,
+            () => CreateContentReader("Microsoft.Xna.Framework.Content.SpriteFontReader"));
+        ContentTypeReaderManager.AddTypeCreator(
+            texture2DReader,
+            () => CreateContentReader("Microsoft.Xna.Framework.Content.Texture2DReader"));
+
         _graphics = new GraphicsDeviceManager(this);
         _physicsWorld = new World(Vector2.Zero);
         Content.RootDirectory = "Content";
@@ -69,6 +112,20 @@ public class Game1 : Game
         IsFixedTimeStep = true;
     }
 
+    [UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2026",
+        Justification = "MonoGame.Framework is a TrimmerRootAssembly, preserving its internal content readers.")]
+    [UnconditionalSuppressMessage(
+        "Trimming",
+        "IL2072",
+        Justification = "MonoGame.Framework is a TrimmerRootAssembly, preserving reader constructors.")]
+    private static ContentTypeReader CreateContentReader(string typeName)
+    {
+        var readerType = typeof(ContentManager).Assembly.GetType(typeName, throwOnError: true)!;
+        return (ContentTypeReader)Activator.CreateInstance(readerType, nonPublic: true)!;
+    }
+
     protected override void Initialize()
     {
         base.Initialize();
@@ -81,6 +138,7 @@ public class Game1 : Game
         // Create a 1x1 white pixel texture for line drawing
         _pixelTexture = new Texture2D(GraphicsDevice, 1, 1);
         _pixelTexture.SetData([ Color.White ]);
+        _hudFont = Content.Load<SpriteFont>("HudFont");
     }
 
     protected override void Update(GameTime gameTime)
@@ -104,6 +162,7 @@ public class Game1 : Game
                 SendInputStateToServer(gameTime);
                 ReceiveStateUpdates();
                 ReconcileState(gameTime);
+                EmitThrusterParticles();
                 break;
             case ClientMode.GameOver:
                 if (now - _gameOverAtMillis >= 5000)
@@ -116,6 +175,7 @@ public class Game1 : Game
                 Window.Title = $"Space Rocks - {_resultText}; returning to lobby...";
                 break;
         }
+        UpdateParticles(gameTime.ElapsedGameTime.TotalSeconds);
 
         base.Update(gameTime);
     }
@@ -149,11 +209,16 @@ public class Game1 : Game
                     {
                         var v1 = WorldToScreen(body.GetWorldPoint(vertices[i]), offset, scale);
                         var v2 = WorldToScreen(body.GetWorldPoint(vertices[(i + 1) % vertices.Count]), offset, scale);
-                        var isLocalPlayer = ReferenceEquals(body, _playerBodies.ElementAtOrDefault(_playerId));
+                        var playerIndex = _playerBodies.IndexOf(body);
+                        var isLocalPlayer = playerIndex == _playerId;
                         if (isLocalPlayer)
                         {
-                            DrawLine(_spriteBatch, v1, v2, Color.DarkCyan, 7f);
-                            DrawLine(_spriteBatch, v1, v2, Color.Cyan, 3f);
+                            DrawLine(_spriteBatch, v1, v2, Color.DarkCyan, 4f);
+                            DrawLine(_spriteBatch, v1, v2, Color.Cyan, 2f);
+                        }
+                        else if (playerIndex >= 0)
+                        {
+                            DrawLine(_spriteBatch, v1, v2, PlayerColor(playerIndex), 2f);
                         }
                         else
                         {
@@ -182,6 +247,18 @@ public class Game1 : Game
                     radius * 2),
                 Color.Yellow);
         }
+
+        foreach (var particle in _particles)
+        {
+            var position = WorldToScreen(particle.Position, offset, scale);
+            var size = Math.Max(1, (int)(particle.Size * scale));
+            _spriteBatch.Draw(
+                _pixelTexture,
+                new Rectangle((int)position.X - size / 2, (int)position.Y - size / 2, size, size),
+                particle.Color);
+        }
+
+        DrawScreenOverlay(gameTime, _spriteBatch);
 
         _spriteBatch.End();
 
@@ -237,8 +314,10 @@ public class Game1 : Game
             _roundTripMs = Smooth(_roundTripMs, roundTripMs);
 
             ReadOnlySpan<byte> state = serverState.AsSpan(4);
+            _serverStatus = state[0];
             var playerCount = state[1];
             var spaceRockCount = state[2];
+            _spaceRockCount = spaceRockCount;
             var shotCount = state[3];
             var expectedLength = 8 + playerCount * 30 + spaceRockCount * 16 + shotCount * 18;
             if (state.Length < expectedLength)
@@ -246,10 +325,13 @@ public class Game1 : Game
                 return;
             }
             var serverMillis = BinaryPrimitives.ReadUInt32LittleEndian(state.Slice(4));
+            _serverMillis = serverMillis;
+            _alivePlayers = 0;
 
             // Option A: Full override (simple, but janky)
             _localState = state.ToArray();
             var rankings = new List<(byte Id, ushort Score, uint SurvivalMs)>();
+            _playerScores.Clear();
             while (_playerBodies.Count < playerCount)
             {
                 var body = CreatePlayerBody();
@@ -272,10 +354,16 @@ public class Game1 : Game
                 if (millis != 0)
                 {
                     rankings.Add(((byte)i, score, millis == uint.MaxValue ? serverMillis : millis));
+                    _playerScores.Add(((byte)i, score, millis > serverMillis));
+                    if (millis > serverMillis)
+                    {
+                        _alivePlayers++;
+                    }
                 }
 
                 if (i == _playerId && appliedInputMillis != 0)
                 {
+                    _playerScore = score;
                     var inputToStateMs = ElapsedMillis(appliedInputMillis, clientMillis);
                     _inputToStateMs = Smooth(_inputToStateMs, inputToStateMs);
                     _hasInputLatency = true;
@@ -293,9 +381,16 @@ public class Game1 : Game
                 body.Enabled = true;
             }
 
-            while (_spaceRockBodies.Count < spaceRockCount)
+            while (_spaceRockBodies.Count < 26)
             {
-                _spaceRockBodies.Add(_physicsWorld.CreateRectangle(4f, 4f, 1f, Vector2.Zero, 0, BodyType.Dynamic));
+                var id = (byte)_spaceRockBodies.Count;
+                var body = CreateSpaceRockBody(id, 4f);
+                body.Enabled = false;
+                _spaceRockBodies.Add(body);
+            }
+            foreach (var body in _spaceRockBodies)
+            {
+                body.Enabled = false;
             }
             for(int i = 0; i < spaceRockCount; ++i) {
                 // space rock
@@ -304,33 +399,28 @@ public class Game1 : Game
                 var y = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset + 4));
                 var pos = new Vector2(x, y);
                 var rotation = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset + 8));
-                var size = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset + 12));
-
-                var body = _spaceRockBodies[i];
-                var currentShape = body.FixtureList[0].Shape;
-                if (currentShape is nkast.Aether.Physics2D.Collision.Shapes.PolygonShape polygon &&
-                    MathF.Abs(polygon.Vertices.Max(v => v.X) - polygon.Vertices.Min(v => v.X) - size) > 0.01f)
+                var id = _localState[offset + 12];
+                var size = _localState[offset + 13] switch
                 {
-                    body.Remove(body.FixtureList[0]);
-                    body.CreateFixture(new nkast.Aether.Physics2D.Collision.Shapes.PolygonShape(
-                        new nkast.Aether.Physics2D.Common.Vertices
-                        {
-                            new Vector2(-size / 2, -size / 2),
-                            new Vector2(size / 2, -size / 2),
-                            new Vector2(size / 2, size / 2),
-                            new Vector2(-size / 2, size / 2)
-                        },
-                        1f));
+                    2 => 4f * SPACE_ROCK_SCALE,
+                    1 => 2f * SPACE_ROCK_SCALE,
+                    _ => SPACE_ROCK_SCALE
+                };
+                if (id >= _spaceRockBodies.Count)
+                {
+                    continue;
+                }
+                var body = _spaceRockBodies[id];
+                if (_spaceRockSizes[id] != size)
+                {
+                    ReplaceSpaceRockShape(body, id, size);
+                    _spaceRockSizes[id] = size;
                 }
                 body.Position = pos;
                 body.Rotation = rotation;
                 body.Enabled = true;
             }
-            for (var i = spaceRockCount; i < _spaceRockBodies.Count; i++)
-            {
-                _spaceRockBodies[i].Enabled = false;
-            }
-
+            var currentShotPositions = new List<Vector2>(shotCount);
             while (_shotBodies.Count < shotCount)
             {
                 var shot = _physicsWorld.CreateRectangle(0.2f, 0.2f, 0.1f, Vector2.Zero, 0, BodyType.Dynamic);
@@ -352,7 +442,12 @@ public class Game1 : Game
                 var vy = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset + 12));
                 _shotBodies[i].Position = new Vector2(x, y);
                 _shotBodies[i].LinearVelocity = new Vector2(vx, vy);
+                currentShotPositions.Add(_shotBodies[i].Position);
             }
+            EmitImpactParticles(currentShotPositions);
+            _previousShotPositions.Clear();
+            _previousShotPositions.AddRange(currentShotPositions);
+            _previousShotCount = currentShotPositions.Count;
 
             var inputText = _hasInputLatency ? $"{_inputToStateMs:0} ms" : "--";
             Window.Title = $"Space Rocks - RTT {_roundTripMs:0} ms | Input {inputText}";
@@ -474,6 +569,171 @@ public class Game1 : Game
         }
         _receivedStates.Clear();
         _localState = [];
+        _particles.Clear();
+        _previousShotPositions.Clear();
+        _serverStatus = 0;
+        _playerScores.Clear();
+    }
+
+    private void EmitThrusterParticles()
+    {
+        if (_serverStatus != 1 ||
+            !Keyboard.GetState().IsKeyDown(Keys.Up) ||
+            _playerId >= _playerBodies.Count)
+        {
+            return;
+        }
+
+        var ship = _playerBodies[_playerId];
+        if (!ship.Enabled)
+        {
+            return;
+        }
+
+        var forward = new Vector2(MathF.Cos(ship.Rotation), MathF.Sin(ship.Rotation));
+        var rear = ship.Position - forward * 1.25f;
+        var random = Random.Shared;
+        for (var i = 0; i < 2; i++)
+        {
+            var velocity = -forward * (4f + (float)random.NextDouble() * 4f);
+            velocity += new Vector2(
+                (float)(random.NextDouble() - 0.5),
+                (float)(random.NextDouble() - 0.5));
+            _particles.Add(new Particle(rear, velocity, 0.35, Color.Orange, 0.5f));
+        }
+    }
+
+    private void EmitImpactParticles(List<Vector2> currentShotPositions)
+    {
+        if (_previousShotCount <= currentShotPositions.Count)
+        {
+            return;
+        }
+
+        foreach (var previous in _previousShotPositions)
+        {
+            if (currentShotPositions.Any(current => Vector2.DistanceSquared(current, previous) < 25f))
+            {
+                continue;
+            }
+
+            for (var i = 0; i < 8; i++)
+            {
+                var angle = (float)(Random.Shared.NextDouble() * Math.Tau);
+                var speed = 2f + (float)Random.Shared.NextDouble() * 5f;
+                _particles.Add(new Particle(
+                    previous,
+                    new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * speed,
+                    0.35,
+                    Color.Yellow,
+                    0.4f));
+            }
+        }
+    }
+
+    private void UpdateParticles(double elapsedSeconds)
+    {
+        for (var i = _particles.Count - 1; i >= 0; i--)
+        {
+            var particle = _particles[i];
+            particle.LifeSeconds -= elapsedSeconds;
+            if (particle.LifeSeconds <= 0)
+            {
+                _particles.RemoveAt(i);
+                continue;
+            }
+
+            particle.Position += particle.Velocity * (float)elapsedSeconds;
+            particle.Velocity *= 0.96f;
+            _particles[i] = particle;
+        }
+    }
+
+    private void DrawScreenOverlay(GameTime gameTime, SpriteBatch spriteBatch)
+    {
+        var viewport = GraphicsDevice.Viewport.Bounds;
+        if (_mode == ClientMode.Lobby)
+        {
+            DrawCenteredText(spriteBatch, "WAITING FOR PLAYERS", new Vector2(viewport.Width / 2f, viewport.Height / 2f - 20), Color.White);
+            DrawCenteredText(spriteBatch, $"{_waitingPlayers} waiting  |  oldest {_waitSeconds}s", new Vector2(viewport.Width / 2f, viewport.Height / 2f + 18), Color.LightGray);
+            return;
+        }
+
+        if (_mode == ClientMode.GameOver)
+        {
+            var secondsLeft = Math.Max(0, 5 - (int)((gameTime.TotalGameTime.TotalMilliseconds - _gameOverAtMillis) / 1000));
+            spriteBatch.Draw(_pixelTexture, viewport, Color.Black * 0.6f);
+            DrawCenteredText(spriteBatch, _resultText, new Vector2(viewport.Width / 2f, viewport.Height / 2f - 25), Color.Yellow);
+            DrawCenteredText(spriteBatch, $"Score {_playerScore}  |  Returning in {secondsLeft}", new Vector2(viewport.Width / 2f, viewport.Height / 2f + 18), Color.White);
+            return;
+        }
+
+        var hud = $"Score {_playerScore}   Alive {_alivePlayers}   Rocks {_spaceRockCount}   " +
+                  $"Time {Math.Max(0, (GameStateDurationMs - Math.Max(0, (int)_serverMillis - 3000)) / 1000)}s";
+        DrawText(spriteBatch, hud, new Vector2(14, 12), Color.White);
+        var input = _hasInputLatency ? $"{_inputToStateMs:0}ms" : "--";
+        DrawText(spriteBatch, $"RTT {_roundTripMs:0}ms   Input {input}", new Vector2(14, 34), Color.LightGray);
+        DrawScorePanel(spriteBatch, viewport);
+
+        if (_serverStatus == 0)
+        {
+            var count = Math.Max(1, 3 - (int)(_serverMillis / 1000));
+            DrawCenteredText(spriteBatch, count.ToString(), new Vector2(viewport.Width / 2f, viewport.Height / 2f), Color.Yellow);
+        }
+        else if (_serverMillis < 3500)
+        {
+            DrawCenteredText(spriteBatch, "GO!", new Vector2(viewport.Width / 2f, viewport.Height / 2f), Color.LimeGreen);
+        }
+    }
+
+    const int GameStateDurationMs = 300000;
+
+    private static Color PlayerColor(int playerId) =>
+        playerId switch
+        {
+            0 => Color.Cyan,
+            1 => Color.Orange,
+            2 => Color.LimeGreen,
+            3 => Color.Magenta,
+            4 => Color.Gold,
+            5 => Color.CornflowerBlue,
+            6 => Color.LightPink,
+            7 => Color.Turquoise,
+            8 => Color.OrangeRed,
+            _ => Color.LightGreen
+        };
+
+    private void DrawScorePanel(SpriteBatch spriteBatch, Rectangle viewport)
+    {
+        if (_playerScores.Count == 0)
+        {
+            return;
+        }
+
+        var x = viewport.Width - 150;
+        DrawText(spriteBatch, "SCORE", new Vector2(x, 12), Color.White);
+        var row = 0;
+        foreach (var player in _playerScores
+                     .OrderByDescending(p => p.Score)
+                     .ThenBy(p => p.Id))
+        {
+            var label = $"P{player.Id + 1}  {player.Score}{(player.Id == _playerId ? "  YOU" : "")}";
+            DrawText(spriteBatch, label, new Vector2(x, 34 + row * 20),
+                player.Alive ? PlayerColor(player.Id) : Color.Gray);
+            row++;
+        }
+    }
+
+    private void DrawText(SpriteBatch spriteBatch, string text, Vector2 position, Color color)
+    {
+        spriteBatch.DrawString(_hudFont, text, position + Vector2.One, Color.Black);
+        spriteBatch.DrawString(_hudFont, text, position, color);
+    }
+
+    private void DrawCenteredText(SpriteBatch spriteBatch, string text, Vector2 center, Color color)
+    {
+        var size = _hudFont.MeasureString(text);
+        DrawText(spriteBatch, text, center - size / 2f, color);
     }
 
     private nkast.Aether.Physics2D.Dynamics.Body CreatePlayerBody()
@@ -488,5 +748,41 @@ public class Game1 : Game
         ],
         1f));
         return body;
+    }
+
+    private nkast.Aether.Physics2D.Dynamics.Body CreateSpaceRockBody(byte id, float size)
+    {
+        var body = _physicsWorld.CreateRectangle(size, size, 1f, Vector2.Zero, 0, BodyType.Dynamic);
+        ReplaceSpaceRockShape(body, id, size);
+        return body;
+    }
+
+    private static void ReplaceSpaceRockShape(
+        nkast.Aether.Physics2D.Dynamics.Body body,
+        byte id,
+        float size)
+    {
+        if (body.FixtureList.Count > 0)
+        {
+            body.Remove(body.FixtureList[0]);
+        }
+        body.CreateFixture(new nkast.Aether.Physics2D.Collision.Shapes.PolygonShape(
+            SpaceRockVertices(id, size),
+            1f));
+    }
+
+    private static nkast.Aether.Physics2D.Common.Vertices SpaceRockVertices(byte id, float size)
+    {
+        var random = new Random(id * 7919 + 17);
+        var vertices = new nkast.Aether.Physics2D.Common.Vertices();
+        var vertexCount = 7 + random.Next(4);
+        for (var i = 0; i < vertexCount; i++)
+        {
+            var angle = i * MathF.Tau / vertexCount +
+                (float)(random.NextDouble() - 0.5) * MathF.Tau / vertexCount * 0.45f;
+            var radius = size * (0.24f + (float)random.NextDouble() * 0.26f);
+            vertices.Add(new Vector2(MathF.Cos(angle) * radius, MathF.Sin(angle) * radius));
+        }
+        return nkast.Aether.Physics2D.Common.ConvexHull.GiftWrap.GetConvexHull(vertices);
     }
 }

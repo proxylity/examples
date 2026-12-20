@@ -6,6 +6,7 @@ public record class Player(byte id, nkast.Aether.Physics2D.Dynamics.Body body, b
     public int score = 0;
     public uint livedUntilMillis;
     public uint lastInputMillis;
+    public uint lastShotMillis;
 };
 public record struct SpaceRock(byte id, nkast.Aether.Physics2D.Dynamics.Body body, float size);
 public record struct Shot(byte id, nkast.Aether.Physics2D.Dynamics.Body body, uint firedAtMillis)
@@ -24,26 +25,29 @@ public enum GameStatus : byte
 
 public record struct GameState(uint gameId, Dictionary<byte, Player> players, Dictionary<byte, SpaceRock> spaceRocks, List<Shot> shots, List<Action> deferred, uint currentMillis)
 {
-    public GameStatus status = GameStatus.InProgress;
+    public GameStatus status = GameStatus.WaitingForPlayers;
 
     public const int GAME_DURATION_SECONDS = 300;
+    public const int COUNTDOWN_MILLIS = 3000;
     public const float WORLD_HEIGHT = 100f;
     public const float WORLD_WIDTH = 100f;
 
     public const int PLAYERS = 10;
     public const int SPACE_ROCKS = 10;
     public const int MAX_SPACE_ROCKS = 26;
-    public const float MIN_SPACE_ROCK_SIZE = 1f;
+    public const float SPACE_ROCK_SCALE = 1.4142135f; // sqrt(2), doubling polygon area
+    public const float MIN_SPACE_ROCK_SIZE = SPACE_ROCK_SCALE;
     public const int MAX_SHOTS_PER_PLAYER = 4;
     public const int MAX_SHOT_AGE_MILLIS = 3000;
+    public const int SHOT_COOLDOWN_MILLIS = 175;
     public const int MAX_SHOTS = PLAYERS * MAX_SHOTS_PER_PLAYER;
 
     public const float MAX_PLAYER_SPEED = 20f;
     public const float ROTATION_STEP = MathF.PI / 45f; // 4 degrees per input
-    public const float THRUST_FORCE = 14f;
+    public const float THRUST_FORCE = 22f;
 
     public const int PLAYER_RECORD_SIZE = 30; // x(4) y(4) rotation(4) vx(4) vy(4) score(2), livedUntilMillis(4), lastInputMillis(4)
-    public const int SPACE_ROCK_RECORD_SIZE = 16; // x(4) y(4) rotation(4) size(4)
+    public const int SPACE_ROCK_RECORD_SIZE = 16; // x(4) y(4) rotation(4) id(1) sizeClass(1) reserved(2)
     public const int SHOT_RECORD_SIZE = 18; // x(4) y(4) vx(4) vy(4) player(1), reserved(1)
     public const int HEADER_SIZE = 8; // message type(1) player count(1) space rock count(1) shot count(1) currentMillis(4)
 

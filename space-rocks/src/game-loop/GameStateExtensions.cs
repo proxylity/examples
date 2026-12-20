@@ -64,8 +64,10 @@ public static class GameStateExtensions
                     var force = new Vector2((float)Math.Cos(playerBody.Rotation), (float)Math.Sin(playerBody.Rotation)) * GameState.THRUST_FORCE;
                     playerBody.ApplyForce(force);
                 }
-                if (input.shootPressed)
+                if (input.shootPressed &&
+                    game_state.currentMillis - player.lastShotMillis >= GameState.SHOT_COOLDOWN_MILLIS)
                 {
+                    player.lastShotMillis = game_state.currentMillis;
                     var body = world.CreateRectangle(0.2f, 0.2f, 0.1f, playerBody.Position + new Vector2((float)Math.Cos(playerBody.Rotation), (float)Math.Sin(playerBody.Rotation)) * 2.2f, playerBody.Rotation, BodyType.Dynamic);
                     body.FixtureList[0].CollisionGroup = playerBody.FixtureList[0].CollisionGroup;
                     var shotVelocity = playerBody.LinearVelocity + new Vector2((float)Math.Cos(playerBody.Rotation), (float)Math.Sin(playerBody.Rotation)) * 50f;
@@ -204,8 +206,15 @@ public static class GameStateExtensions
             offset += 4;
             BinaryPrimitives.WriteSingleLittleEndian(gameState.buffer.AsSpan(offset), spaceRock.body.Rotation);
             offset += 4;
-            BinaryPrimitives.WriteSingleLittleEndian(gameState.buffer.AsSpan(offset), spaceRock.size);
-            offset += 4;
+            gameState.buffer[offset++] = spaceRock.id;
+            gameState.buffer[offset++] = spaceRock.size switch
+            {
+                >= 3f * GameState.SPACE_ROCK_SCALE => 2,
+                >= 1.5f * GameState.SPACE_ROCK_SCALE => 1,
+                _ => 0
+            };
+            gameState.buffer[offset++] = 0;
+            gameState.buffer[offset++] = 0;
         }
         foreach (var shot in gameState.shots)
         {
