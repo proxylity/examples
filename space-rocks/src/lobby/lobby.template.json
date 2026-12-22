@@ -4,6 +4,10 @@
   "Parameters": {
     "LobbyTableName": { "Type": "String" },
     "LobbyTableArn": { "Type": "String" },
+    "ChatTableName": { "Type": "String" },
+    "ChatTableArn": { "Type": "String" },
+    "LeaderboardTableName": { "Type": "String" },
+    "LeaderboardTableArn": { "Type": "String" },
     "GameLoopArn": { "Type": "String" },
     "GameQueueUrl": { "Type": "String" }
   },
@@ -19,6 +23,8 @@
         "Environment": {
           "Variables": {
             "LOBBY_TABLE_NAME": { "Ref": "LobbyTableName" },
+            "CHAT_TABLE_NAME": { "Ref": "ChatTableName" },
+            "LEADERBOARD_TABLE_NAME": { "Ref": "LeaderboardTableName" },
             "GAME_LOOP_ARN": { "Ref": "GameLoopArn" },
             "GAME_QUEUE_URL": { "Ref": "GameQueueUrl" }
           }
@@ -59,9 +65,14 @@
                 "dynamodb:UpdateItem",
                 "dynamodb:DeleteItem",
                 "dynamodb:Scan",
+                "dynamodb:Query",
                 "dynamodb:TransactWriteItems"
               ],
-              "Resource": { "Ref": "LobbyTableArn" }
+              "Resource": [
+                { "Ref": "LobbyTableArn" },
+                { "Ref": "ChatTableArn" },
+                { "Ref": "LeaderboardTableArn" }
+              ]
             },
             {
               "Effect": "Allow",

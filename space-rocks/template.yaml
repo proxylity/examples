@@ -61,6 +61,17 @@ Resources:
       SecurityGroupIds:
         - !Ref SqsEndpointSecurityGroup
 
+  DynamoDbVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: false
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
+      VpcId: !Ref VpcId
+      SubnetIds: !Ref VpcSubnetIds
+      SecurityGroupIds:
+        - !Ref SqsEndpointSecurityGroup
+
   GameLoop:
     Type: AWS::Serverless::Application
     Properties:
@@ -68,6 +79,9 @@ Resources:
       Parameters:
         ValkeyConnectionString: !Ref ValkeyConnectionString
         InputQueueArn: !GetAtt GameInputQueue.Arn
+        LeaderboardTableName: !Ref LeaderboardTable
+        LeaderboardTableArn: !GetAtt LeaderboardTable.Arn
+        DynamoDbEndpointDnsName: !Select [1, !Split [":", !Select [0, !GetAtt DynamoDbVpcEndpoint.DnsEntries]]]
         VpcSubnetIds: !Join [",", !Ref VpcSubnetIds]
         VpcSecurityGroupIds: !Join [",", !Ref VpcSecurityGroupIds]
         SqsEndpointDnsName: !Select [1, !Split [":", !Select [0, !GetAtt SqsVpcEndpoint.DnsEntries]]]
@@ -95,6 +109,38 @@ Resources:
         AttributeName: ExpiresAt
         Enabled: true
 
+  ChatTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: Room
+          AttributeType: S
+        - AttributeName: MessageKey
+          AttributeType: S
+      KeySchema:
+        - AttributeName: Room
+          KeyType: HASH
+        - AttributeName: MessageKey
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ExpiresAt
+        Enabled: true
+
+  LeaderboardTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: ClientId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: ClientId
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ExpiresAt
+        Enabled: true
+
   LobbyFunction:
     Type: AWS::Serverless::Application
     Properties:
@@ -102,6 +148,10 @@ Resources:
       Parameters:
         LobbyTableName: !Ref LobbyTable
         LobbyTableArn: !GetAtt LobbyTable.Arn
+        ChatTableName: !Ref ChatTable
+        ChatTableArn: !GetAtt ChatTable.Arn
+        LeaderboardTableName: !Ref LeaderboardTable
+        LeaderboardTableArn: !GetAtt LeaderboardTable.Arn
         GameLoopArn: !GetAtt GameLoop.Outputs.FunctionArn
         GameQueueUrl: !Ref GameInputQueue
 
@@ -171,6 +221,9 @@ Resources:
           LogGroupName: !Ref DestinationLogs
           DestinationArn: !GetAtt GameResponder.Outputs.FunctionArn
         - Description: Queues client input for the game loop.
+          Arguments:
+            MessageGroupIdExpression: "[4:5]"
+            MessageGroupIdFormatter: hex
           Role:
             Arn: !GetAtt DestinationRole.Arn
           Batching:

@@ -11,6 +11,9 @@
       "Type": "String",
       "Description": "ARN of the SQS queue containing client input."
     },
+    "LeaderboardTableName": { "Type": "String" },
+    "LeaderboardTableArn": { "Type": "String" },
+    "DynamoDbEndpointDnsName": { "Type": "String" },
     "SqsEndpointDnsName": {
       "Type": "String",
       "Description": "Private DNS name of the SQS VPC interface endpoint."
@@ -74,6 +77,12 @@
             },
             "SQS_ENDPOINT_DNS_NAME": {
               "Ref": "SqsEndpointDnsName"
+            },
+            "LEADERBOARD_TABLE_NAME": {
+              "Ref": "LeaderboardTableName"
+            },
+            "DYNAMODB_ENDPOINT_DNS_NAME": {
+              "Ref": "DynamoDbEndpointDnsName"
             }
           }
         },
@@ -179,6 +188,17 @@
               "Resource": {
                 "Ref": "InputQueueArn"
               }
+            },
+            {
+              "Sid": "UpdateLeaderboard",
+              "Effect": "Allow",
+              "Action": [
+                "dynamodb:GetItem",
+                "dynamodb:PutItem",
+                "dynamodb:UpdateItem",
+                "dynamodb:TransactWriteItems"
+              ],
+              "Resource": { "Ref": "LeaderboardTableArn" }
             }
           ]
         },

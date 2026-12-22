@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Buffers.Binary;
 using Amazon.Lambda.Core;
+using Amazon.DynamoDBv2;
+using Amazon.DynamoDBv2.Model;
 using Microsoft.Xna.Framework;
 using nkast.Aether.Physics2D.Dynamics;
 using Valkey.Glide;
@@ -13,6 +15,10 @@ public class Function
         ?? throw new InvalidOperationException($"{nameof(VALKEY_CONNECTION_STRING)} environment variable is not set");
     static readonly string SQS_ENDPOINT_DNS_NAME = Environment.GetEnvironmentVariable(nameof(SQS_ENDPOINT_DNS_NAME))
         ?? throw new InvalidOperationException($"{nameof(SQS_ENDPOINT_DNS_NAME)} environment variable is not set");
+    static readonly string LEADERBOARD_TABLE_NAME = Environment.GetEnvironmentVariable(nameof(LEADERBOARD_TABLE_NAME))
+        ?? throw new InvalidOperationException($"{nameof(LEADERBOARD_TABLE_NAME)} environment variable is not set");
+    static readonly string DYNAMODB_ENDPOINT_DNS_NAME = Environment.GetEnvironmentVariable(nameof(DYNAMODB_ENDPOINT_DNS_NAME))
+        ?? throw new InvalidOperationException($"{nameof(DYNAMODB_ENDPOINT_DNS_NAME)} environment variable is not set");
     const double FRAME_MS = 1000.0 / 60.0;
     const int MAX_EXCEPTIONS_LOGGED = 10;
 
@@ -20,13 +26,16 @@ public class Function
     {
         // Each game has a unique ID
         var gameId = request["gameId"]?.GetValue<uint>() ?? throw new ArgumentException("gameId (uint) is required in request");
+        var matchId = request["matchId"]?.GetValue<string>() ?? throw new ArgumentException("matchId is required in request");
         var queueUrl = request["sqsQueueUrl"]?.GetValue<string>() ?? throw new ArgumentException("sqsQueueUrl is required in request");
-        var player_tokens = request["players"]?.AsArray().Select(n => n?.AsObject() ?? []).Select(p =>
-                p.TryGetPropertyValue("token", out var token_node) && token_node != null ? token_node.GetValue<string>()
-                ?? throw new ArgumentException("player token value (uint) is required") : throw new ArgumentException("player token is required"))
-            .Select(Convert.FromBase64String)
-            .ToArray()
-            ?? throw new ArgumentException("players array (objects) is required in request");
+        var players = request["players"]?.AsArray().Select(n => n?.AsObject()
+                ?? throw new ArgumentException("player is required"))
+            .Select(p => (
+                Token: Convert.FromBase64String(p["token"]?.GetValue<string>() ?? throw new ArgumentException("player token is required")),
+                ClientId: p["clientId"]?.GetValue<string>() ?? throw new ArgumentException("player clientId is required"),
+                Name: p["name"]?.GetValue<string>() ?? throw new ArgumentException("player name is required")))
+            .ToArray() ?? throw new ArgumentException("players array is required in request");
+        var player_tokens = players.Select(p => p.Token).ToArray();
 
         context.Logger.LogLine($"Starting game {gameId} with {player_tokens.Length} players. Game will run for {GameState.GAME_DURATION_SECONDS} seconds.");
 
@@ -75,6 +84,13 @@ public class Function
             await valkey.StringSetAsync($"game_state:{game_state.gameId}", finalState, TimeSpan.FromMinutes(10));
         }
 
+        using var dynamo = new AmazonDynamoDBClient(new AmazonDynamoDBConfig
+        {
+            ServiceURL = $"https://{DYNAMODB_ENDPOINT_DNS_NAME}"
+        });
+        await UpdateLeaderboardAsync(dynamo, matchId, players.Select((player, index) =>
+            (player.ClientId, player.Name, Score: game_state.players[(byte)index].score)).ToArray());
+
         var status = $"Game over at {DateTime.UtcNow} with {context.RemainingTime} remaining for execution. Players: " +
             string.Join(", ", game_state.players.Values.Select(p => $"Player {p.id}: Score {p.score}, Lived Until {p.livedUntilMillis}ms"));
         context.Logger.LogInformation(status);
@@ -83,6 +99,57 @@ public class Function
         {
             ["status"] = status
         };
+    }
+
+    private static async Task UpdateLeaderboardAsync(IAmazonDynamoDB dynamo, string matchId, (string ClientId, string Name, int Score)[] players)
+    {
+        var marker = $"__match__:{matchId}";
+        var writes = new List<TransactWriteItem>
+        {
+            new() { Put = new Put
+            {
+                TableName = LEADERBOARD_TABLE_NAME,
+                Item = new()
+                {
+                    ["ClientId"] = new AttributeValue { S = marker },
+                    ["ExpiresAt"] = new AttributeValue
+                    {
+                        N = DateTimeOffset.UtcNow.AddDays(7).ToUnixTimeSeconds().ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    }
+                },
+                ConditionExpression = "attribute_not_exists(ClientId)"
+            } }
+        };
+        foreach (var player in players)
+        {
+            writes.Add(new() { Update = new Update
+            {
+                TableName = LEADERBOARD_TABLE_NAME,
+                Key = new() { ["ClientId"] = new AttributeValue { S = player.ClientId } },
+                UpdateExpression = "SET DisplayName = :name ADD TotalScore :score",
+                ExpressionAttributeValues = new()
+                {
+                    [":name"] = new AttributeValue { S = player.Name },
+                    [":score"] = new AttributeValue { N = player.Score.ToString(System.Globalization.CultureInfo.InvariantCulture) }
+                }
+            } });
+        }
+
+        try
+        {
+            await dynamo.TransactWriteItemsAsync(new() { TransactItems = writes });
+        }
+        catch (TransactionCanceledException)
+        {
+            var existing = await dynamo.GetItemAsync(new()
+            {
+                TableName = LEADERBOARD_TABLE_NAME,
+                Key = new() { ["ClientId"] = new AttributeValue { S = marker } },
+                ConsistentRead = true
+            });
+            if (!existing.IsItemSet)
+                throw;
+        }
     }
 
     private static async Task RunGameLoop(BlockingCollection<List<InputRecord>> input_queue, GameState game_state, World world, IDatabase valkey, Amazon.Lambda.Core.ILambdaLogger logger, CancellationToken token)

@@ -10,6 +10,7 @@ using Microsoft.Xna.Framework.Content;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
 using nkast.Aether.Physics2D.Dynamics;
+using SpaceRocks;
 
 namespace game_client;
 
@@ -31,7 +32,7 @@ struct Particle
     }
 }
 
-public class Game1 : Game
+public class SpaceRocksGame : Game
 {
     private World _physicsWorld;
 
@@ -46,6 +47,7 @@ public class Game1 : Game
 
     private GraphicsDeviceManager _graphics;
     private SpriteBatch _spriteBatch;
+    private RasterizerState _arenaRasterizer;
 
     private Texture2D _pixelTexture;
     private SpriteFont _hudFont;
@@ -56,21 +58,32 @@ public class Game1 : Game
     readonly System.Collections.Generic.Queue<byte[]> _receivedStates = [];
     byte[] _localState = [];
 
-    IPEndPoint _serverEndpoint;
-    readonly UdpClient _udpClient;
+    UdpClient _udpClient;
 
     enum ClientMode { Lobby, Playing, GameOver }
 
     readonly IPEndPoint _lobbyEndpoint;
     readonly IPEndPoint _gameEndpoint;
     readonly byte[] _clientId;
+    readonly string _displayName;
     ClientMode _mode = ClientMode.Lobby;
     uint _gameId;
     byte _playerId;
     byte[] _playerToken = [];
     double _nextLobbySendMillis;
     double _gameOverAtMillis;
-    byte _lobbyRequestType;
+    bool _ready;
+    bool _rejoining;
+    bool _typingChat;
+    string _chatInput = "";
+    Guid? _pendingChatId;
+    string _pendingChatText;
+    long _lobbySequence;
+    long _lastLobbyResponse;
+    KeyboardState _previousKeyboard;
+    MouseState _previousMouse;
+    readonly List<string> _lobbyChat = [];
+    readonly List<(string Name, long Score)> _leaderboard = [];
     int _waitingPlayers;
     int _waitSeconds;
     string _resultText = "Game over";
@@ -84,7 +97,7 @@ public class Game1 : Game
     int _spaceRockCount;
     readonly List<(byte Id, ushort Score, bool Alive)> _playerScores = [];
 
-    public Game1(IPEndPoint lobbyEndpoint, IPEndPoint gameEndpoint, byte[] clientId)
+    public SpaceRocksGame(IPEndPoint lobbyEndpoint, IPEndPoint gameEndpoint, byte[] clientId, string displayName)
     {
         const string spriteFontReader =
             "Microsoft.Xna.Framework.Content.SpriteFontReader, MonoGame.Framework, Version=3.8.4.1, Culture=neutral, PublicKeyToken=null";
@@ -104,9 +117,10 @@ public class Game1 : Game
 
         _lobbyEndpoint = lobbyEndpoint;
         _gameEndpoint = gameEndpoint;
-        _serverEndpoint = lobbyEndpoint;
         _clientId = clientId;
+        _displayName = displayName;
         _udpClient = new UdpClient();
+        Window.TextInput += OnTextInput;
 
         TargetElapsedTime = TimeSpan.FromMilliseconds(50);
         IsFixedTimeStep = true;
@@ -131,9 +145,20 @@ public class Game1 : Game
         base.Initialize();
     }
 
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _udpClient.Dispose();
+            _arenaRasterizer?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
     protected override void LoadContent()
     {
         _spriteBatch = new SpriteBatch(GraphicsDevice);
+        _arenaRasterizer = new RasterizerState { ScissorTestEnable = true };
 
         // Create a 1x1 white pixel texture for line drawing
         _pixelTexture = new Texture2D(GraphicsDevice, 1, 1);
@@ -143,20 +168,23 @@ public class Game1 : Game
 
     protected override void Update(GameTime gameTime)
     {
-        if (GamePad.GetState(PlayerIndex.One).Buttons.Back == ButtonState.Pressed || Keyboard.GetState().IsKeyDown(Keys.Escape))
+        var keyboard = Keyboard.GetState();
+        if (GamePad.GetState(PlayerIndex.One).Buttons.Back == ButtonState.Pressed ||
+            (keyboard.IsKeyDown(Keys.Escape) && _previousKeyboard.IsKeyUp(Keys.Escape) && !_typingChat))
             Exit();
 
         var now = gameTime.TotalGameTime.TotalMilliseconds;
         switch (_mode)
         {
             case ClientMode.Lobby:
+                UpdateLobbyControls(keyboard);
                 if (now >= _nextLobbySendMillis)
                 {
                     SendLobbyState();
                     _nextLobbySendMillis = now + 1000;
                 }
                 ReceiveLobbyUpdate();
-                Window.Title = $"Space Rocks - Lobby: {_waitingPlayers} waiting ({_waitSeconds}s)";
+                Window.Title = $"Space Rocks - Lobby: {_waitingPlayers} ready ({_waitSeconds}s)";
                 break;
             case ClientMode.Playing:
                 SendInputStateToServer(gameTime);
@@ -168,7 +196,9 @@ public class Game1 : Game
                 if (now - _gameOverAtMillis >= 5000)
                 {
                     ClearBodies();
-                    _lobbyRequestType = 1;
+                    _ready = false;
+                    _rejoining = true;
+                    _typingChat = false;
                     _nextLobbySendMillis = 0;
                     _mode = ClientMode.Lobby;
                 }
@@ -176,42 +206,67 @@ public class Game1 : Game
                 break;
         }
         UpdateParticles(gameTime.ElapsedGameTime.TotalSeconds);
+        _previousKeyboard = keyboard;
+        _previousMouse = Mouse.GetState();
 
         base.Update(gameTime);
     }
 
     protected override void Draw(GameTime gameTime)
     {
-        GraphicsDevice.Clear(Color.CornflowerBlue);
+        GraphicsDevice.Clear(new Color(12, 19, 34));
 
         _spriteBatch.Begin();
         var viewport = GraphicsDevice.Viewport.Bounds;
-        var scale = MathF.Min(viewport.Width / WORLD_WIDTH, viewport.Height / WORLD_HEIGHT);
-        var offset = new Vector2(
-            (viewport.Width - WORLD_WIDTH * scale) * 0.5f,
-            (viewport.Height - WORLD_HEIGHT * scale) * 0.5f);
+        var arena = ArenaBounds(viewport);
+        var scale = arena.Width / WORLD_WIDTH;
+        var offset = new Vector2(arena.X, arena.Y);
 
-        foreach (var body in _physicsWorld.BodyList)
+        if (_mode != ClientMode.Lobby)
         {
-            if (!body.Enabled || _shotBodies.Contains(body))
+            _spriteBatch.Draw(_pixelTexture, new Rectangle(arena.X, arena.Y, arena.Width + 1, arena.Height + 1),
+                new Color(17, 29, 46));
+            var edgeColor = new Color(92, 144, 164);
+            _spriteBatch.Draw(_pixelTexture, new Rectangle(arena.X, arena.Y, arena.Width + 1, 1), edgeColor);
+            _spriteBatch.Draw(_pixelTexture, new Rectangle(arena.X, arena.Bottom, arena.Width + 1, 1), edgeColor);
+            _spriteBatch.Draw(_pixelTexture, new Rectangle(arena.X, arena.Y, 1, arena.Height + 1), edgeColor);
+            _spriteBatch.Draw(_pixelTexture, new Rectangle(arena.Right, arena.Y, 1, arena.Height + 1), edgeColor);
+        }
+        _spriteBatch.End();
+
+        if (_mode != ClientMode.Lobby)
+        {
+            var previousScissor = GraphicsDevice.ScissorRectangle;
+            GraphicsDevice.ScissorRectangle = arena;
+            _spriteBatch.Begin(rasterizerState: _arenaRasterizer);
+            Span<Vector2> wrapOffsets = stackalloc Vector2[9];
+
+            foreach (var body in _physicsWorld.BodyList)
             {
-                continue;
-            }
-            // Draw each body (player, space rock, shot) based on its position and rotation using
-            // line drawings of the shape.
-            if (body.FixtureList.Count > 0)
-            {
-                var shape = body.FixtureList[0].Shape;
-                if (shape is nkast.Aether.Physics2D.Collision.Shapes.PolygonShape polygon)
+                if (!body.Enabled || _shotBodies.Contains(body) || body.FixtureList.Count == 0 ||
+                    body.FixtureList[0].Shape is not nkast.Aether.Physics2D.Collision.Shapes.PolygonShape polygon)
+                    continue;
+
+                var vertices = polygon.Vertices;
+                var min = new Vector2(float.MaxValue);
+                var max = new Vector2(float.MinValue);
+                foreach (var vertex in vertices)
                 {
-                    var vertices = polygon.Vertices;
-                    for (int i = 0; i < vertices.Count; i++)
+                    var point = body.GetWorldPoint(vertex);
+                    min = Vector2.Min(min, point);
+                    max = Vector2.Max(max, point);
+                }
+                var padding = new Vector2(4f / scale);
+                var count = GetWrapOffsets(min - padding, max + padding, wrapOffsets);
+                var playerIndex = _playerBodies.IndexOf(body);
+                for (var copy = 0; copy < count; copy++)
+                {
+                    var copyOffset = offset + wrapOffsets[copy] * scale;
+                    for (var i = 0; i < vertices.Count; i++)
                     {
-                        var v1 = WorldToScreen(body.GetWorldPoint(vertices[i]), offset, scale);
-                        var v2 = WorldToScreen(body.GetWorldPoint(vertices[(i + 1) % vertices.Count]), offset, scale);
-                        var playerIndex = _playerBodies.IndexOf(body);
-                        var isLocalPlayer = playerIndex == _playerId;
-                        if (isLocalPlayer)
+                        var v1 = WorldToScreen(body.GetWorldPoint(vertices[i]), copyOffset, scale);
+                        var v2 = WorldToScreen(body.GetWorldPoint(vertices[(i + 1) % vertices.Count]), copyOffset, scale);
+                        if (playerIndex == _playerId)
                         {
                             DrawLine(_spriteBatch, v1, v2, Color.DarkCyan, 4f);
                             DrawLine(_spriteBatch, v1, v2, Color.Cyan, 2f);
@@ -227,37 +282,42 @@ public class Game1 : Game
                     }
                 }
             }
-        }
 
-        foreach (var shot in _shotBodies)
-        {
-            if (!shot.Enabled)
+            foreach (var shot in _shotBodies)
             {
-                continue;
+                if (!shot.Enabled)
+                    continue;
+
+                var radius = (int)MathF.Max(MIN_SHOT_SCREEN_RADIUS, 0.1f * scale);
+                var extent = new Vector2((radius + 1f) / scale);
+                var count = GetWrapOffsets(shot.Position - extent, shot.Position + extent, wrapOffsets);
+                for (var copy = 0; copy < count; copy++)
+                {
+                    var position = WorldToScreen(shot.Position + wrapOffsets[copy], offset, scale);
+                    _spriteBatch.Draw(_pixelTexture,
+                        new Rectangle((int)position.X - radius, (int)position.Y - radius, radius * 2, radius * 2),
+                        Color.Yellow);
+                }
             }
 
-            var position = WorldToScreen(shot.Position, offset, scale);
-            var radius = (int)MathF.Max(MIN_SHOT_SCREEN_RADIUS, 0.1f * scale);
-            _spriteBatch.Draw(
-                _pixelTexture,
-                new Rectangle(
-                    (int)position.X - radius,
-                    (int)position.Y - radius,
-                    radius * 2,
-                    radius * 2),
-                Color.Yellow);
+            foreach (var particle in _particles)
+            {
+                var size = Math.Max(1, (int)(particle.Size * scale));
+                var extent = new Vector2((size + 1f) / (2f * scale));
+                var count = GetWrapOffsets(particle.Position - extent, particle.Position + extent, wrapOffsets);
+                for (var copy = 0; copy < count; copy++)
+                {
+                    var position = WorldToScreen(particle.Position + wrapOffsets[copy], offset, scale);
+                    _spriteBatch.Draw(_pixelTexture,
+                        new Rectangle((int)position.X - size / 2, (int)position.Y - size / 2, size, size),
+                        particle.Color);
+                }
+            }
+            _spriteBatch.End();
+            GraphicsDevice.ScissorRectangle = previousScissor;
         }
 
-        foreach (var particle in _particles)
-        {
-            var position = WorldToScreen(particle.Position, offset, scale);
-            var size = Math.Max(1, (int)(particle.Size * scale));
-            _spriteBatch.Draw(
-                _pixelTexture,
-                new Rectangle((int)position.X - size / 2, (int)position.Y - size / 2, size, size),
-                particle.Color);
-        }
-
+        _spriteBatch.Begin();
         DrawScreenOverlay(gameTime, _spriteBatch);
 
         _spriteBatch.End();
@@ -285,7 +345,7 @@ public class Game1 : Game
         var computed_signature = hmac.ComputeHash(_inputStateBuffer, 0, 12);
         Array.Copy(computed_signature, 0, _inputStateBuffer, 12, 16);
 
-        _udpClient.SendAsync(_inputStateBuffer, _inputStateBuffer.Length, _serverEndpoint).GetAwaiter().GetResult();
+        _udpClient.SendAsync(_inputStateBuffer, _inputStateBuffer.Length, _gameEndpoint).GetAwaiter().GetResult();
     }
 
     private void ReceiveStateUpdates()
@@ -293,7 +353,8 @@ public class Game1 : Game
         // Non-blocking receive
         if (_udpClient.Available > 0)
         {
-            byte[] data = _udpClient.Receive(ref _serverEndpoint);
+            var sender = new IPEndPoint(IPAddress.Any, 0);
+            byte[] data = _udpClient.Receive(ref sender);
             _receivedStates.Enqueue(data);
         }
     }
@@ -484,6 +545,32 @@ public class Game1 : Game
         return new Vector2(point.X * scale + offset.X, point.Y * scale + offset.Y);
     }
 
+    private static int GetWrapOffsets(Vector2 min, Vector2 max, Span<Vector2> offsets)
+    {
+        var count = 0;
+        for (var x = -1; x <= 1; x++)
+        {
+            if (x < 0 && max.X <= WORLD_WIDTH || x > 0 && min.X >= 0)
+                continue;
+            for (var y = -1; y <= 1; y++)
+            {
+                if (y < 0 && max.Y <= WORLD_HEIGHT || y > 0 && min.Y >= 0)
+                    continue;
+                offsets[count++] = new Vector2(x * WORLD_WIDTH, y * WORLD_HEIGHT);
+            }
+        }
+        return count;
+    }
+
+    private static Rectangle ArenaBounds(Rectangle viewport)
+    {
+        var sideWidth = Math.Min(176, viewport.Width / 3);
+        var availableWidth = Math.Max(1, viewport.Width - sideWidth - 36);
+        var availableHeight = Math.Max(1, viewport.Height - 96);
+        var size = Math.Min(availableWidth, availableHeight);
+        return new Rectangle(12 + (availableWidth - size) / 2, 72 + (availableHeight - size) / 2, size, size);
+    }
+
     private static uint ElapsedMillis(uint sent, uint received)
     {
         return received - sent;
@@ -494,14 +581,60 @@ public class Game1 : Game
         return current == 0 ? sample : current + (sample - current) * 0.2;
     }
 
+    private void UpdateLobbyControls(KeyboardState keyboard)
+    {
+        var enterPressed = keyboard.IsKeyDown(Keys.Enter) && _previousKeyboard.IsKeyUp(Keys.Enter);
+        if (enterPressed)
+        {
+            if (!_typingChat)
+            {
+                _typingChat = true;
+            }
+            else if (!string.IsNullOrWhiteSpace(_chatInput) && _pendingChatId is null)
+            {
+                _pendingChatId = Guid.NewGuid();
+                _pendingChatText = _chatInput.Trim();
+                _chatInput = "";
+                _typingChat = false;
+                _nextLobbySendMillis = 0;
+            }
+            else if (_chatInput.Length == 0)
+            {
+                _typingChat = false;
+            }
+        }
+        if (_typingChat && keyboard.IsKeyDown(Keys.Escape) && _previousKeyboard.IsKeyUp(Keys.Escape))
+            _typingChat = false;
+
+        var mouse = Mouse.GetState();
+        if (!_typingChat &&
+            ((keyboard.IsKeyDown(Keys.R) && _previousKeyboard.IsKeyUp(Keys.R)) ||
+             (mouse.LeftButton == ButtonState.Pressed && _previousMouse.LeftButton == ButtonState.Released &&
+              ReadyButton().Contains(mouse.Position))))
+        {
+            _ready = !_ready;
+            _nextLobbySendMillis = 0;
+        }
+    }
+
+    private void OnTextInput(object sender, TextInputEventArgs e)
+    {
+        if (_mode != ClientMode.Lobby || !_typingChat)
+            return;
+        if (e.Character == '\b' && _chatInput.Length > 0)
+            _chatInput = _chatInput[..^1];
+        else if (e.Character >= ' ' && e.Character <= '~' && _chatInput.Length < 80)
+            _chatInput += e.Character;
+    }
+
+    private static Rectangle ReadyButton() => new(36, 84, 165, 40);
+
     private void SendLobbyState()
     {
-        var request = new byte[17];
-        request[0] = _lobbyRequestType;
-        _clientId.CopyTo(request, 1);
-        _serverEndpoint = _lobbyEndpoint;
+        _lobbySequence = Math.Max(_lobbySequence + 1, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var request = LobbyProtocol.WriteUpdate(_clientId, _displayName, _ready, _rejoining,
+            _gameId, _lobbySequence, _pendingChatId, _pendingChatText);
         _udpClient.SendAsync(request, request.Length, _lobbyEndpoint).GetAwaiter().GetResult();
-        _lobbyRequestType = 0;
     }
 
     private void ReceiveLobbyUpdate()
@@ -511,27 +644,48 @@ public class Game1 : Game
             return;
         }
 
-        var data = _udpClient.Receive(ref _serverEndpoint);
-        if (data.Length == 5 && data[0] == 0)
+        var sender = new IPEndPoint(IPAddress.Any, 0);
+        var data = _udpClient.Receive(ref sender);
+        if (data.Length > 0 && data[0] == LobbyProtocol.Assignment &&
+            LobbyProtocol.TryReadAssignment(data, out var assignment))
         {
-            _waitingPlayers = data[1];
-            _waitSeconds = BinaryPrimitives.ReadUInt16LittleEndian(data.AsSpan(2));
+            if (assignment.Sequence <= _lastLobbyResponse || _rejoining)
+                return;
+            _lastLobbyResponse = assignment.Sequence;
+            _gameId = assignment.GameId;
+            _playerId = assignment.PlayerId;
+            _playerToken = assignment.Token;
+            ResetUdpClient();
+            _mode = ClientMode.Playing;
+            _typingChat = false;
+            _roundTripMs = 0;
+            _inputToStateMs = 0;
+            _hasInputLatency = false;
+            Window.Title = $"Space Rocks - Joining game {_gameId} as player {_playerId}";
             return;
         }
-        if (data.Length != 22 || data[0] != 1)
+        if (data.Length > 0 && data[0] == LobbyProtocol.Lobby &&
+            LobbyProtocol.TryReadLobby(data, out var lobby))
         {
+            if (lobby.Sequence <= _lastLobbyResponse)
+                return;
+            _lastLobbyResponse = lobby.Sequence;
+            _rejoining = false;
+            _waitingPlayers = lobby.ReadyCount;
+            _waitSeconds = (int)lobby.WaitSeconds;
+            if (lobby.ChatAck == _pendingChatId)
+            {
+                _pendingChatId = null;
+                _pendingChatText = null;
+            }
+            _lobbyChat.Clear();
+            foreach (var chat in lobby.Chat)
+                _lobbyChat.Add($"{chat.Name}: {chat.Text}");
+            _leaderboard.Clear();
+            _leaderboard.AddRange(lobby.Leaderboard);
             return;
         }
-
-        _gameId = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(1));
-        _playerId = data[5];
-        _playerToken = data.AsSpan(6, 16).ToArray();
-        _serverEndpoint = _gameEndpoint;
-        _mode = ClientMode.Playing;
-        _roundTripMs = 0;
-        _inputToStateMs = 0;
-        _hasInputLatency = false;
-        Window.Title = $"Space Rocks - Joining game {_gameId} as player {_playerId}";
+        Console.Error.WriteLine("Invalid lobby response.");
     }
 
     private void EnterGameOver(
@@ -542,6 +696,7 @@ public class Game1 : Game
         {
             return;
         }
+        ResetUdpClient();
         _mode = ClientMode.GameOver;
         _gameOverAtMillis = gameTime.TotalGameTime.TotalMilliseconds;
         var order = rankings
@@ -561,6 +716,13 @@ public class Game1 : Game
         Window.Title = $"Space Rocks - {_resultText}";
     }
 
+    private void ResetUdpClient()
+    {
+        var next = new UdpClient(0);
+        _udpClient.Dispose();
+        _udpClient = next;
+    }
+
     private void ClearBodies()
     {
         foreach (var body in _playerBodies.Concat(_spaceRockBodies).Concat(_shotBodies))
@@ -571,7 +733,12 @@ public class Game1 : Game
         _localState = [];
         _particles.Clear();
         _previousShotPositions.Clear();
+        _previousShotCount = 0;
         _serverStatus = 0;
+        _serverMillis = 0;
+        _playerScore = 0;
+        _alivePlayers = 0;
+        _spaceRockCount = 0;
         _playerScores.Clear();
     }
 
@@ -654,8 +821,7 @@ public class Game1 : Game
         var viewport = GraphicsDevice.Viewport.Bounds;
         if (_mode == ClientMode.Lobby)
         {
-            DrawCenteredText(spriteBatch, "WAITING FOR PLAYERS", new Vector2(viewport.Width / 2f, viewport.Height / 2f - 20), Color.White);
-            DrawCenteredText(spriteBatch, $"{_waitingPlayers} waiting  |  oldest {_waitSeconds}s", new Vector2(viewport.Width / 2f, viewport.Height / 2f + 18), Color.LightGray);
+            DrawLobby(spriteBatch, viewport);
             return;
         }
 
@@ -668,25 +834,136 @@ public class Game1 : Game
             return;
         }
 
-        var hud = $"Score {_playerScore}   Alive {_alivePlayers}   Rocks {_spaceRockCount}   " +
-                  $"Time {Math.Max(0, (GameStateDurationMs - Math.Max(0, (int)_serverMillis - 3000)) / 1000)}s";
-        DrawText(spriteBatch, hud, new Vector2(14, 12), Color.White);
+        var panelColor = new Color(24, 35, 54);
+        var mutedColor = new Color(160, 177, 198);
+        spriteBatch.Draw(_pixelTexture, new Rectangle(12, 12, viewport.Width - 24, 48), panelColor);
+        var hud = $"SCORE {_playerScore}  |  ALIVE {_alivePlayers}  |  ROCKS {_spaceRockCount}  |  " +
+                  $"TIME {Math.Max(0, (GameStateDurationMs - Math.Max(0, (int)_serverMillis - 3000)) / 1000)}s";
+        DrawText(spriteBatch, hud, new Vector2(24, 14), Color.White);
         var input = _hasInputLatency ? $"{_inputToStateMs:0}ms" : "--";
-        DrawText(spriteBatch, $"RTT {_roundTripMs:0}ms   Input {input}", new Vector2(14, 34), Color.LightGray);
+        DrawText(spriteBatch, $"RTT {_roundTripMs:0}ms   |   Input {input}", new Vector2(24, 36), mutedColor);
         DrawScorePanel(spriteBatch, viewport);
 
+        var arena = ArenaBounds(viewport);
         if (_serverStatus == 0)
         {
             var count = Math.Max(1, 3 - (int)(_serverMillis / 1000));
-            DrawCenteredText(spriteBatch, count.ToString(), new Vector2(viewport.Width / 2f, viewport.Height / 2f), Color.Yellow);
+            DrawCenteredText(spriteBatch, count.ToString(), new Vector2(arena.Center.X, arena.Center.Y), Color.Yellow);
         }
         else if (_serverMillis < 3500)
         {
-            DrawCenteredText(spriteBatch, "GO!", new Vector2(viewport.Width / 2f, viewport.Height / 2f), Color.LimeGreen);
+            DrawCenteredText(spriteBatch, "GO!", new Vector2(arena.Center.X, arena.Center.Y), Color.LimeGreen);
         }
     }
 
     const int GameStateDurationMs = 300000;
+
+    private void DrawLobby(SpriteBatch spriteBatch, Rectangle viewport)
+    {
+        var panelColor = new Color(24, 35, 54);
+        var insetColor = new Color(15, 25, 41);
+        var mutedColor = new Color(160, 177, 198);
+        var accentColor = new Color(99, 216, 229);
+
+        DrawText(spriteBatch, "SPACE ROCKS  /  LOBBY", new Vector2(24, 24), Color.White);
+        var identity = FitText($"Playing as {_displayName}", Math.Max(0, viewport.Width - 340));
+        DrawText(spriteBatch, identity,
+            new Vector2(viewport.Width - 24 - _hudFont.MeasureString(identity).X, 24), mutedColor);
+
+        spriteBatch.Draw(_pixelTexture, new Rectangle(24, 76, viewport.Width - 48, 56), panelColor);
+        var button = ReadyButton();
+        spriteBatch.Draw(_pixelTexture, button, _ready ? new Color(30, 115, 99) : new Color(54, 72, 96));
+        DrawCenteredText(spriteBatch, _ready ? "[X] READY (R)" : "[ ] READY (R)",
+            new Vector2(button.Center.X, button.Center.Y), Color.White);
+        DrawText(spriteBatch, $"{_waitingPlayers} ready  |  {_waitSeconds}s waiting",
+            new Vector2(button.Right + 18, 83), Color.White);
+        DrawText(spriteBatch, _ready ? "You will join the next match" : "Set ready to join a match",
+            new Vector2(button.Right + 18, 105), mutedColor);
+
+        var contentWidth = viewport.Width - 64;
+        var scoreWidth = Math.Min(300, contentWidth * 2 / 5);
+        var chatPanel = new Rectangle(24, 148, contentWidth - scoreWidth, viewport.Height - 172);
+        var scorePanel = new Rectangle(chatPanel.Right + 16, 148, scoreWidth, viewport.Height - 172);
+        spriteBatch.Draw(_pixelTexture, chatPanel, panelColor);
+        spriteBatch.Draw(_pixelTexture, scorePanel, panelColor);
+        DrawText(spriteBatch, "LOBBY CHAT", new Vector2(chatPanel.X + 16, chatPanel.Y + 14), accentColor);
+        DrawText(spriteBatch, "LEADERBOARD", new Vector2(scorePanel.X + 16, scorePanel.Y + 14), accentColor);
+        spriteBatch.Draw(_pixelTexture, new Rectangle(chatPanel.X + 16, chatPanel.Y + 40, chatPanel.Width - 32, 1), mutedColor * 0.35f);
+        spriteBatch.Draw(_pixelTexture, new Rectangle(scorePanel.X + 16, scorePanel.Y + 40, scorePanel.Width - 32, 1), mutedColor * 0.35f);
+
+        var input = new Rectangle(chatPanel.X + 12, chatPanel.Bottom - 48, chatPanel.Width - 24, 34);
+        var lineCount = Math.Max(0, (input.Y - chatPanel.Y - 51) / 22);
+        var lines = _lobbyChat.SelectMany(message => WrapText(message, chatPanel.Width - 32)).TakeLast(lineCount).ToList();
+        if (lines.Count == 0)
+            DrawText(spriteBatch, "No messages yet", new Vector2(chatPanel.X + 16, chatPanel.Y + 52), mutedColor);
+        for (var i = 0; i < lines.Count; i++)
+            DrawText(spriteBatch, lines[i], new Vector2(chatPanel.X + 16, chatPanel.Y + 52 + i * 22), Color.White);
+
+        spriteBatch.Draw(_pixelTexture, input, insetColor);
+        var visibleInput = _chatInput;
+        while (visibleInput.Length > 0 && _hudFont.MeasureString($"> {visibleInput}_").X > input.Width - 20)
+            visibleInput = visibleInput[1..];
+        var prompt = _typingChat ? $"> {visibleInput}_" : "Enter to chat";
+        DrawText(spriteBatch, prompt, new Vector2(input.X + 10, input.Y + 7), _typingChat ? Color.White : mutedColor);
+        if (_pendingChatId is not null)
+            DrawText(spriteBatch, "Sending...", new Vector2(chatPanel.Right - 100, chatPanel.Y + 14), mutedColor);
+
+        if (_leaderboard.Count == 0)
+            DrawText(spriteBatch, "No scores yet", new Vector2(scorePanel.X + 16, scorePanel.Y + 52), mutedColor);
+        for (var i = 0; i < _leaderboard.Count; i++)
+        {
+            var y = scorePanel.Y + 52 + i * 28;
+            var rank = $"{i + 1}.";
+            var score = _leaderboard[i].Score.ToString();
+            var nameX = scorePanel.X + 46;
+            var scoreTextWidth = _hudFont.MeasureString(score).X;
+            var maxScoreWidth = Math.Max(1, scorePanel.Right - 28 - nameX - _hudFont.MeasureString("M...").X);
+            var scoreScale = Math.Min(1f, maxScoreWidth / scoreTextWidth);
+            var scoreX = scorePanel.Right - 16 - scoreTextWidth * scoreScale;
+            var name = FitText(_leaderboard[i].Name, Math.Max(0, scoreX - nameX - 12));
+            DrawText(spriteBatch, rank, new Vector2(scorePanel.X + 16, y), mutedColor);
+            DrawText(spriteBatch, name, new Vector2(nameX, y), Color.White);
+            DrawText(spriteBatch, score, new Vector2(scoreX, y + _hudFont.LineSpacing * (1 - scoreScale) / 2),
+                Color.White, scoreScale);
+        }
+    }
+
+    private string FitText(string text, float maxWidth)
+    {
+        if (_hudFont.MeasureString(text).X <= maxWidth)
+            return text;
+        const string suffix = "...";
+        if (_hudFont.MeasureString(suffix).X > maxWidth)
+            return "";
+        while (text.Length > 0 && _hudFont.MeasureString(text + suffix).X > maxWidth)
+            text = text[..^1];
+        return text + suffix;
+    }
+
+    private IEnumerable<string> WrapText(string text, int maxWidth)
+    {
+        var line = "";
+        foreach (var character in text)
+        {
+            if (line.Length > 0 && _hudFont.MeasureString(line + character).X > maxWidth)
+            {
+                var space = line.LastIndexOf(' ');
+                if (space > 0)
+                {
+                    yield return line[..space];
+                    line = line[(space + 1)..];
+                }
+                else
+                {
+                    yield return line;
+                    line = "";
+                }
+            }
+            line += character;
+        }
+        if (line.Length > 0)
+            yield return line;
+    }
 
     private static Color PlayerColor(int playerId) =>
         playerId switch
@@ -705,29 +982,32 @@ public class Game1 : Game
 
     private void DrawScorePanel(SpriteBatch spriteBatch, Rectangle viewport)
     {
-        if (_playerScores.Count == 0)
-        {
-            return;
-        }
-
-        var x = viewport.Width - 150;
-        DrawText(spriteBatch, "SCORE", new Vector2(x, 12), Color.White);
+        var width = Math.Min(176, viewport.Width / 3);
+        var panel = new Rectangle(viewport.Width - width - 12, 72, width, 42 + _playerScores.Count * 22);
+        var mutedColor = new Color(160, 177, 198);
+        spriteBatch.Draw(_pixelTexture, panel, new Color(24, 35, 54));
+        DrawText(spriteBatch, "SCORES", new Vector2(panel.X + 12, panel.Y + 10), new Color(99, 216, 229));
         var row = 0;
         foreach (var player in _playerScores
                      .OrderByDescending(p => p.Score)
                      .ThenBy(p => p.Id))
         {
-            var label = $"P{player.Id + 1}  {player.Score}{(player.Id == _playerId ? "  YOU" : "")}";
-            DrawText(spriteBatch, label, new Vector2(x, 34 + row * 20),
-                player.Alive ? PlayerColor(player.Id) : Color.Gray);
+            var y = panel.Y + 37 + row * 22;
+            var color = player.Alive ? PlayerColor(player.Id) : Color.Gray;
+            DrawText(spriteBatch, $"P{player.Id + 1}", new Vector2(panel.X + 12, y), color);
+            if (player.Id == _playerId)
+                DrawText(spriteBatch, "YOU", new Vector2(panel.X + 52, y), color);
+            var score = player.Score.ToString();
+            DrawText(spriteBatch, score, new Vector2(panel.Right - 12 - _hudFont.MeasureString(score).X, y), color);
             row++;
         }
+        DrawText(spriteBatch, "EDGES WRAP", new Vector2(panel.X + 12, viewport.Height - 32), mutedColor);
     }
 
-    private void DrawText(SpriteBatch spriteBatch, string text, Vector2 position, Color color)
+    private void DrawText(SpriteBatch spriteBatch, string text, Vector2 position, Color color, float scale = 1f)
     {
-        spriteBatch.DrawString(_hudFont, text, position + Vector2.One, Color.Black);
-        spriteBatch.DrawString(_hudFont, text, position, color);
+        spriteBatch.DrawString(_hudFont, text, position + Vector2.One, Color.Black, 0, Vector2.Zero, scale, SpriteEffects.None, 0);
+        spriteBatch.DrawString(_hudFont, text, position, color, 0, Vector2.Zero, scale, SpriteEffects.None, 0);
     }
 
     private void DrawCenteredText(SpriteBatch spriteBatch, string text, Vector2 center, Color color)
