@@ -55,7 +55,7 @@ public class SpaceRocksGame : Game
     readonly List<Vector2> _previousShotPositions = [];
     int _previousShotCount;
 
-    readonly System.Collections.Generic.Queue<byte[]> _receivedStates = [];
+    byte[] _receivedState = [];
     byte[] _localState = [];
 
     UdpClient _udpClient;
@@ -87,11 +87,11 @@ public class SpaceRocksGame : Game
     int _waitingPlayers;
     int _waitSeconds;
     string _resultText = "Game over";
-    double _roundTripMs;
     double _inputToStateMs;
     bool _hasInputLatency;
     byte _serverStatus;
     uint _serverMillis;
+    uint _lastAppliedServerMillis;
     ushort _playerScore;
     int _alivePlayers;
     int _spaceRockCount;
@@ -350,31 +350,37 @@ public class SpaceRocksGame : Game
 
     private void ReceiveStateUpdates()
     {
-        // Non-blocking receive
-        if (_udpClient.Available > 0)
+        byte[] newest = [];
+        while (_udpClient.Available > 0)
         {
             var sender = new IPEndPoint(IPAddress.Any, 0);
             byte[] data = _udpClient.Receive(ref sender);
-            _receivedStates.Enqueue(data);
+            if (data.Length >= 8 &&
+                (newest.Length == 0 || BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(4)) >
+                    BinaryPrimitives.ReadUInt32LittleEndian(newest.AsSpan(4))))
+            {
+                newest = data;
+            }
+        }
+        if (newest.Length > 0)
+        {
+            _receivedState = newest;
         }
     }
 
     private void ReconcileState(GameTime gameTime)
     {
-        if (_receivedStates.Count > 0)
+        if (_receivedState.Length > 0)
         {
-            var serverState = _receivedStates.Dequeue();
-            if (serverState.Length < 12)
+            var serverState = _receivedState;
+            _receivedState = [];
+            if (serverState.Length < 8)
             {
                 return;
             }
 
-            var responseMillis = BinaryPrimitives.ReadUInt32LittleEndian(serverState);
             var clientMillis = (uint)gameTime.TotalGameTime.TotalMilliseconds;
-            var roundTripMs = ElapsedMillis(responseMillis, clientMillis);
-            _roundTripMs = Smooth(_roundTripMs, roundTripMs);
-
-            ReadOnlySpan<byte> state = serverState.AsSpan(4);
+            ReadOnlySpan<byte> state = serverState;
             _serverStatus = state[0];
             var playerCount = state[1];
             var spaceRockCount = state[2];
@@ -386,7 +392,12 @@ public class SpaceRocksGame : Game
                 return;
             }
             var serverMillis = BinaryPrimitives.ReadUInt32LittleEndian(state.Slice(4));
+            if (serverMillis <= _lastAppliedServerMillis)
+            {
+                return;
+            }
             _serverMillis = serverMillis;
+            _lastAppliedServerMillis = serverMillis;
             _alivePlayers = 0;
 
             // Option A: Full override (simple, but janky)
@@ -511,7 +522,7 @@ public class SpaceRocksGame : Game
             _previousShotCount = currentShotPositions.Count;
 
             var inputText = _hasInputLatency ? $"{_inputToStateMs:0} ms" : "--";
-            Window.Title = $"Space Rocks - RTT {_roundTripMs:0} ms | Input {inputText}";
+            Window.Title = $"Space Rocks - Input {inputText}";
             if (state[0] >= 8)
             {
                 EnterGameOver(gameTime, rankings);
@@ -658,7 +669,6 @@ public class SpaceRocksGame : Game
             ResetUdpClient();
             _mode = ClientMode.Playing;
             _typingChat = false;
-            _roundTripMs = 0;
             _inputToStateMs = 0;
             _hasInputLatency = false;
             Window.Title = $"Space Rocks - Joining game {_gameId} as player {_playerId}";
@@ -729,13 +739,14 @@ public class SpaceRocksGame : Game
         {
             body.Enabled = false;
         }
-        _receivedStates.Clear();
+        _receivedState = [];
         _localState = [];
         _particles.Clear();
         _previousShotPositions.Clear();
         _previousShotCount = 0;
         _serverStatus = 0;
         _serverMillis = 0;
+        _lastAppliedServerMillis = 0;
         _playerScore = 0;
         _alivePlayers = 0;
         _spaceRockCount = 0;
@@ -841,7 +852,7 @@ public class SpaceRocksGame : Game
                   $"TIME {Math.Max(0, (GameStateDurationMs - Math.Max(0, (int)_serverMillis - 3000)) / 1000)}s";
         DrawText(spriteBatch, hud, new Vector2(24, 14), Color.White);
         var input = _hasInputLatency ? $"{_inputToStateMs:0}ms" : "--";
-        DrawText(spriteBatch, $"RTT {_roundTripMs:0}ms   |   Input {input}", new Vector2(24, 36), mutedColor);
+        DrawText(spriteBatch, $"INPUT {input}", new Vector2(24, 36), mutedColor);
         DrawScorePanel(spriteBatch, viewport);
 
         var arena = ArenaBounds(viewport);

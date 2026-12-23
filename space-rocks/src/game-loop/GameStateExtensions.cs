@@ -34,7 +34,12 @@ public static class GameStateExtensions
         }
     }
 
-    public static void ApplyPlayerInputs(this GameState game_state, List<InputRecord>? input_batch, World world)
+    public static void ApplyPlayerInputs(
+        this GameState game_state,
+        List<InputRecord>? input_batch,
+        World world,
+        Dictionary<byte, ClientRoute> clientRoutes,
+        bool applyActions)
     {
         foreach (var input in input_batch ?? [])
         {
@@ -47,12 +52,20 @@ public static class GameStateExtensions
             if (!ValidateSignature(player.token, input))
                 continue; // invalid signature
 
+            if (unchecked((int)(input.millis - player.lastInputMillis)) > 0 || player.lastInputMillis == 0)
+            {
+                player.lastInputMillis = input.millis;
+                if (input.route is { } route)
+                {
+                    clientRoutes[input.playerId] = route;
+                }
+            }
+
+            if (!applyActions)
+                continue;
+
             if (player.livedUntilMillis > game_state.currentMillis)
             {
-                if (unchecked((int)(input.millis - player.lastInputMillis)) > 0 || player.lastInputMillis == 0)
-                {
-                    player.lastInputMillis = input.millis;
-                }
                 var playerBody = player.body;
                 playerBody.AngularVelocity = 0;
                 if (input.leftPressed)

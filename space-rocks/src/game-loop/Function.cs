@@ -1,25 +1,27 @@
 using System.Collections.Concurrent;
 using System.Buffers.Binary;
+using System.Text.Json;
+using System.Threading.Channels;
 using Amazon.Lambda.Core;
 using Amazon.DynamoDBv2;
 using Amazon.DynamoDBv2.Model;
+using Amazon.SimpleNotificationService;
+using Amazon.SimpleNotificationService.Model;
 using Microsoft.Xna.Framework;
 using nkast.Aether.Physics2D.Dynamics;
-using Valkey.Glide;
 
 namespace game_loop;
 
 public class Function
 {
-    static readonly string VALKEY_CONNECTION_STRING = Environment.GetEnvironmentVariable(nameof(VALKEY_CONNECTION_STRING))
-        ?? throw new InvalidOperationException($"{nameof(VALKEY_CONNECTION_STRING)} environment variable is not set");
-    static readonly string SQS_ENDPOINT_DNS_NAME = Environment.GetEnvironmentVariable(nameof(SQS_ENDPOINT_DNS_NAME))
-        ?? throw new InvalidOperationException($"{nameof(SQS_ENDPOINT_DNS_NAME)} environment variable is not set");
+    static readonly string STATE_TOPIC_ARN = Environment.GetEnvironmentVariable(nameof(STATE_TOPIC_ARN))
+        ?? throw new InvalidOperationException($"{nameof(STATE_TOPIC_ARN)} environment variable is not set");
+    static readonly string AWS_REGION = Environment.GetEnvironmentVariable(nameof(AWS_REGION))
+        ?? throw new InvalidOperationException($"{nameof(AWS_REGION)} environment variable is not set");
     static readonly string LEADERBOARD_TABLE_NAME = Environment.GetEnvironmentVariable(nameof(LEADERBOARD_TABLE_NAME))
         ?? throw new InvalidOperationException($"{nameof(LEADERBOARD_TABLE_NAME)} environment variable is not set");
-    static readonly string DYNAMODB_ENDPOINT_DNS_NAME = Environment.GetEnvironmentVariable(nameof(DYNAMODB_ENDPOINT_DNS_NAME))
-        ?? throw new InvalidOperationException($"{nameof(DYNAMODB_ENDPOINT_DNS_NAME)} environment variable is not set");
     const double FRAME_MS = 1000.0 / 60.0;
+    const int FRAMES_PER_STATE_UPDATE = 3;
     const int MAX_EXCEPTIONS_LOGGED = 10;
 
     public static async Task<System.Text.Json.Nodes.JsonObject> FunctionHandler(System.Text.Json.Nodes.JsonObject request, ILambdaContext context)
@@ -43,16 +45,9 @@ public class Function
         var cts = new CancellationTokenSource(TimeSpan.FromSeconds(GameState.GAME_DURATION_SECONDS + 10));
 
         // Set up SQS client to poll for messages
-        var sqs = new Amazon.SQS.AmazonSQSClient(new Amazon.SQS.AmazonSQSConfig
-        {
-            ServiceURL = $"https://{SQS_ENDPOINT_DNS_NAME}"
-        });
+        using var sqs = new Amazon.SQS.AmazonSQSClient();
+        using var sns = new AmazonSimpleNotificationServiceClient();
 
-        // Set up ValKey client to store game state
-        var connection = await ConnectionMultiplexer.ConnectAsync(VALKEY_CONNECTION_STRING);
-        var valkey = connection.GetDatabase();
-
-        // Game state will be serialized to valkey on each frame
         var game_state = new GameState(gameId, [], [], [], [], 0);
 
         // Initialize a headless World
@@ -63,31 +58,41 @@ public class Function
         context.Logger.LogInformation("World is initialized. Starting input loop and game loop.");
 
         // Run the SQS input polling in it's own loop and add events to a queue for the game loop to consume.
-        var input_queue = new System.Collections.Concurrent.BlockingCollection<List<InputRecord>>(1);
+        var input_queue = new BlockingCollection<List<InputRecord>>(1);
+        var state_updates = Channel.CreateBounded<StatePublication>(new BoundedChannelOptions(1)
+        {
+            FullMode = BoundedChannelFullMode.DropOldest,
+            SingleReader = true,
+            SingleWriter = true
+        });
+        var clientRoutes = new Dictionary<byte, ClientRoute>();
 
         // Run concurrent loops for input polling and game loop
         var input_loop = InputLoopAsync(input_queue, sqs, queueUrl, context.Logger, cts.Token);
-        var game_loop = RunGameLoop(input_queue, game_state, world, valkey, context.Logger, cts.Token);
+        var publisher = PublishStateUpdatesAsync(state_updates.Reader, sns, context.Logger);
+        var game_loop = RunGameLoop(input_queue, state_updates.Writer, game_state, world, clientRoutes, context.Logger, cts.Token);
 
         // if either loop ends, we're done
-        await Task.WhenAny(game_loop, input_loop);
+        await Task.WhenAny(game_loop, input_loop, publisher);
         context.Logger.LogInformation("Game or input loop has ended. Cancelling and cleaning up.");
 
         // End the remaining loops
         cts.Cancel();
         await Task.WhenAll(game_loop, input_loop);
 
-        if (game_state.status == GameStatus.InProgress)
+        if (game_state.status < GameStatus.Ended)
         {
             game_state.status = GameStatus.Ended;
-            var finalState = game_state.UpdateBuffer();
-            await valkey.StringSetAsync($"game_state:{game_state.gameId}", finalState, TimeSpan.FromMinutes(10));
         }
+        // Give the terminal state a timestamp newer than the last periodic update.
+        game_state.currentMillis++;
+        state_updates.Writer.TryWrite(new(
+            game_state.UpdateBuffer(),
+            clientRoutes.Values.ToArray()));
+        state_updates.Writer.TryComplete();
+        await publisher;
 
-        using var dynamo = new AmazonDynamoDBClient(new AmazonDynamoDBConfig
-        {
-            ServiceURL = $"https://{DYNAMODB_ENDPOINT_DNS_NAME}"
-        });
+        using var dynamo = new AmazonDynamoDBClient();
         await UpdateLeaderboardAsync(dynamo, matchId, players.Select((player, index) =>
             (player.ClientId, player.Name, Score: game_state.players[(byte)index].score)).ToArray());
 
@@ -152,7 +157,14 @@ public class Function
         }
     }
 
-    private static async Task RunGameLoop(BlockingCollection<List<InputRecord>> input_queue, GameState game_state, World world, IDatabase valkey, Amazon.Lambda.Core.ILambdaLogger logger, CancellationToken token)
+    internal static async Task RunGameLoop(
+        BlockingCollection<List<InputRecord>> input_queue,
+        ChannelWriter<StatePublication> state_updates,
+        GameState game_state,
+        World world,
+        Dictionary<byte, ClientRoute> clientRoutes,
+        ILambdaLogger logger,
+        CancellationToken token)
     {
         logger.LogInformation("Starting game loop.");
         var timer = System.Diagnostics.Stopwatch.StartNew();
@@ -168,9 +180,10 @@ public class Function
                 game_state.currentMillis = (uint)timer.Elapsed.TotalMilliseconds;
                 if (game_state.status == GameStatus.WaitingForPlayers)
                 {
-                    if (input_queue.TryTake(out _, 1, token))
+                    if (input_queue.TryTake(out var waitingInputs, 1, token))
                     {
                         // Inputs sent during the countdown are intentionally discarded.
+                        game_state.ApplyPlayerInputs(waitingInputs, world, clientRoutes, applyActions: false);
                     }
 
                     if (game_state.currentMillis >= GameState.COUNTDOWN_MILLIS)
@@ -178,8 +191,7 @@ public class Function
                         game_state.status = GameStatus.InProgress;
                     }
 
-                    var countdownPayload = game_state.UpdateBuffer();
-                    await valkey.StringSetAsync($"game_state:{game_state.gameId}", countdownPayload, TimeSpan.FromMinutes(10));
+                    QueueStateUpdate(state_updates, game_state, clientRoutes, frame_number);
                     frame_number++;
                     var countdownTarget = TimeSpan.FromMilliseconds(frame_number * FRAME_MS);
                     var countdownDelay = countdownTarget - timer.Elapsed;
@@ -192,7 +204,7 @@ public class Function
 
                 if (input_queue.TryTake(out var input_batch, 1, token)){
                     logger.LogInformation($"Applying {input_batch.Count} input events to game state.");
-                    game_state.ApplyPlayerInputs(input_batch, world);
+                    game_state.ApplyPlayerInputs(input_batch, world, clientRoutes, applyActions: true);
                 }
 
                 // Limit speed to 20f and shots per player to 4, remove oldest if necessary
@@ -220,9 +232,7 @@ public class Function
                     logger.LogInformation("Game over - setting status to {0}.", game_state.status);
                 }
 
-                // Capture the game state and store it in ValKey
-                var payload = game_state.UpdateBuffer();
-                await valkey.StringSetAsync($"game_state:{game_state.gameId}", payload, TimeSpan.FromMinutes(10));
+                QueueStateUpdate(state_updates, game_state, clientRoutes, frame_number);
 
                 // break the loop if game has ended
                 if (game_state.status >= GameStatus.Ended)
@@ -258,7 +268,59 @@ public class Function
         logger.LogInformation("Game loop has ended.");
    }
 
-    private static async Task InputLoopAsync(System.Collections.Concurrent.BlockingCollection<List<InputRecord>> input_queue, Amazon.SQS.AmazonSQSClient sqs, string queueUrl, Amazon.Lambda.Core.ILambdaLogger logger, CancellationToken token)
+    private static void QueueStateUpdate(
+        ChannelWriter<StatePublication> state_updates,
+        GameState game_state,
+        Dictionary<byte, ClientRoute> clientRoutes,
+        long frame_number)
+    {
+        if (frame_number % FRAMES_PER_STATE_UPDATE == 0)
+        {
+            state_updates.TryWrite(new(game_state.UpdateBuffer(), clientRoutes.Values.ToArray()));
+        }
+    }
+
+    private static async Task PublishStateUpdatesAsync(
+        ChannelReader<StatePublication> state_updates,
+        AmazonSimpleNotificationServiceClient sns,
+        ILambdaLogger logger)
+    {
+        await foreach (var update in state_updates.ReadAllAsync())
+        {
+            if (update.routes.Length == 0)
+            {
+                continue;
+            }
+
+            var data = Convert.ToBase64String(update.payload);
+            var envelope = new OutboundEnvelope(
+                update.routes
+                    .Select(route => new OutboundMessage(new(route.address, route.port), "base64", data))
+                    .ToList());
+            try
+            {
+                await sns.PublishAsync(new PublishRequest
+                {
+                    TopicArn = STATE_TOPIC_ARN,
+                    Message = JsonSerializer.Serialize(envelope, PacketSourceJsonContext.Default.OutboundEnvelope),
+                    MessageAttributes = new()
+                    {
+                        ["EgressRegion"] = new MessageAttributeValue
+                        {
+                            DataType = "String",
+                            StringValue = AWS_REGION
+                        }
+                    }
+                });
+            }
+            catch (Amazon.Runtime.AmazonServiceException ex)
+            {
+                logger.LogError($"Failed to publish game state: {ex.Message}");
+            }
+        }
+    }
+
+    private static async Task InputLoopAsync(BlockingCollection<List<InputRecord>> input_queue, Amazon.SQS.AmazonSQSClient sqs, string queueUrl, ILambdaLogger logger, CancellationToken token)
     {
         logger.LogInformation("Starting input loop.");
         var lastInput = DateTime.UtcNow;
@@ -310,6 +372,17 @@ public class Function
                             var millis = BinaryPrimitives.ReadUInt32LittleEndian(data.AsSpan(8));
                             var signature = data[12..28]; // 16 byte signature
 
+                            ClientRoute? route = null;
+                            if (body.TryGetProperty("Remote", out var remote) &&
+                                remote.TryGetProperty("IpAddress", out var address) &&
+                                address.ValueKind == JsonValueKind.String &&
+                                remote.TryGetProperty("Port", out var port) &&
+                                port.TryGetInt32(out var portNumber) &&
+                                portNumber is > 0 and <= 65535)
+                            {
+                                route = new(address.GetString()!, portNumber);
+                            }
+
                             events.Add(new(
                                 gameId: gameId,
                                 playerId: playerId,
@@ -319,7 +392,8 @@ public class Function
                                 thrustPressed: thrustPressed,
                                 shootPressed: shootPressed,
                                 signature: signature,
-                                payload: data[0..12]
+                                payload: data[0..12],
+                                route: route
                             ));
                         }
                     }
@@ -342,6 +416,8 @@ public class Function
         }
         logger.LogInformation("Input loop has ended.");
     }
+
+    internal sealed record StatePublication(byte[] payload, ClientRoute[] routes);
 
     private static void InitializeWorld(World world, GameState game_state, byte[][] player_tokens)
     {

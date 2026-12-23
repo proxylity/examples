@@ -3,34 +3,19 @@
   "Transform": "AWS::Serverless-2016-10-31",
   "Description": "SAM template for container-based Lambda with AoT executable for use with Proxylity UDP Gateway as a destination.",
   "Parameters": {
-    "ValkeyConnectionString": {
-      "Type": "String",
-      "Description": "Connection string for Valkey service (required)."
-    },
     "InputQueueArn": {
       "Type": "String",
       "Description": "ARN of the SQS queue containing client input."
     },
+    "StateTopicArn": {
+      "Type": "String",
+      "Description": "ARN of the PacketSource SNS topic."
+    },
     "LeaderboardTableName": { "Type": "String" },
     "LeaderboardTableArn": { "Type": "String" },
-    "DynamoDbEndpointDnsName": { "Type": "String" },
-    "SqsEndpointDnsName": {
-      "Type": "String",
-      "Description": "Private DNS name of the SQS VPC interface endpoint."
-    },
     "LambdaExecutionRole": {
       "Type": "String",
       "Description": "IAM Role ARN for Lambda execution (default role will be created if not provided). Modify 'Policy' resource to add permissions as required.",
-      "Default": ""
-    },
-    "VpcSubnetIds": {
-      "Type": "CommaDelimitedList",
-      "Description": "Comma-delimited list of VPC subnet IDs for Lambda function. Leave empty to run Lambda outside VPC.",
-      "Default": ""
-    },
-    "VpcSecurityGroupIds": {
-      "Type": "CommaDelimitedList",
-      "Description": "Comma-delimited list of VPC security group IDs for Lambda function. Leave empty to run Lambda outside VPC.",
       "Default": ""
     }
   },
@@ -41,23 +26,6 @@
           "Ref": "LambdaExecutionRole"
         },
         ""
-      ]
-    },
-    "UseVpcConfig": {
-      "Fn::Not": [
-        {
-          "Fn::Equals": [
-            {
-              "Fn::Join": [
-                "",
-                {
-                  "Ref": "VpcSubnetIds"
-                }
-              ]
-            },
-            ""
-          ]
-        }
       ]
     }
   },
@@ -72,17 +40,11 @@
         "Handler": "bootstrap",
         "Environment": {
           "Variables": {
-            "VALKEY_CONNECTION_STRING": {
-              "Ref": "ValkeyConnectionString"
-            },
-            "SQS_ENDPOINT_DNS_NAME": {
-              "Ref": "SqsEndpointDnsName"
+            "STATE_TOPIC_ARN": {
+              "Ref": "StateTopicArn"
             },
             "LEADERBOARD_TABLE_NAME": {
               "Ref": "LeaderboardTableName"
-            },
-            "DYNAMODB_ENDPOINT_DNS_NAME": {
-              "Ref": "DynamoDbEndpointDnsName"
             }
           }
         },
@@ -97,22 +59,6 @@
             },
             {
               "Ref": "LambdaExecutionRole"
-            }
-          ]
-        },
-        "VpcConfig": {
-          "Fn::If": [
-            "UseVpcConfig",
-            {
-              "SubnetIds": {
-                "Ref": "VpcSubnetIds"
-              },
-              "SecurityGroupIds": {
-                "Ref": "VpcSecurityGroupIds"
-              }
-            },
-            {
-              "Ref": "AWS::NoValue"
             }
           ]
         }
@@ -144,17 +90,6 @@
         "ManagedPolicyArns": [
           {
             "Fn::Sub": "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
-          },
-          {
-            "Fn::If": [
-              "UseVpcConfig",
-              {
-                "Fn::Sub": "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
-              },
-              {
-                "Ref": "AWS::NoValue"
-              }
-            ]
           }
         ]
       }
@@ -187,6 +122,14 @@
               ],
               "Resource": {
                 "Ref": "InputQueueArn"
+              }
+            },
+            {
+              "Sid": "PublishGameState",
+              "Effect": "Allow",
+              "Action": "sns:Publish",
+              "Resource": {
+                "Ref": "StateTopicArn"
               }
             },
             {

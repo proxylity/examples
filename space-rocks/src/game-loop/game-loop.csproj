@@ -19,8 +19,11 @@
     <PackageReference Include="Amazon.Lambda.RuntimeSupport" Version="2.1.0" />
     <PackageReference Include="Amazon.Lambda.Serialization.SystemTextJson" Version="3.0.0" />
     <PackageReference Include="AWSSDK.SQS" Version="4.0.2.31" />
+    <PackageReference Include="AWSSDK.SimpleNotificationService" Version="4.0.2.33" />
     <PackageReference Include="AWSSDK.DynamoDBv2" Version="4.0.18.4" />
     <PackageReference Include="MonoGame.Framework" Version="3.8.5-preview.6" />
-    <PackageReference Include="Valkey.Glide" Version="1.1.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="game-loop-checks" />
   </ItemGroup>
 </Project>

@@ -6,24 +6,6 @@ Parameters:
   ClientCidrToAllow:
     Type: String
     Default: 0.0.0.0/0
-  ValkeyConnectionString:
-    Type: String
-    NoEcho: true
-    Description: ElastiCache/Valkey endpoint in host:port,ssl=true format.
-  VpcSubnetIds:
-    Type: CommaDelimitedList
-    Description: VPC subnet IDs that can reach the Valkey cache. Leave empty only for a publicly reachable cache.
-    Default: ""
-  VpcSecurityGroupIds:
-    Type: CommaDelimitedList
-    Description: Lambda security group IDs that can reach the Valkey cache.
-    Default: ""
-  VpcId:
-    Type: AWS::EC2::VPC::Id
-    Description: VPC containing the Valkey cache subnets.
-  VpcCidr:
-    Type: String
-    Description: CIDR block of the cache VPC.
 
 Mappings:
   ProxylityConfig:
@@ -39,61 +21,18 @@ Resources:
       VisibilityTimeout: 60
       MessageRetentionPeriod: 300
 
-  SqsEndpointSecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: HTTPS access to the private SQS endpoint for Space Rocks Lambdas
-      VpcId: !Ref VpcId
-      SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 443
-          ToPort: 443
-          CidrIp: !Ref VpcCidr
-
-  SqsVpcEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: false
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.sqs
-      VpcId: !Ref VpcId
-      SubnetIds: !Ref VpcSubnetIds
-      SecurityGroupIds:
-        - !Ref SqsEndpointSecurityGroup
-
-  DynamoDbVpcEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcEndpointType: Interface
-      PrivateDnsEnabled: false
-      ServiceName: !Sub com.amazonaws.${AWS::Region}.dynamodb
-      VpcId: !Ref VpcId
-      SubnetIds: !Ref VpcSubnetIds
-      SecurityGroupIds:
-        - !Ref SqsEndpointSecurityGroup
+  GameStateTopic:
+    Type: AWS::SNS::Topic
 
   GameLoop:
     Type: AWS::Serverless::Application
     Properties:
       Location: ./src/game-loop/game-loop.template.json
       Parameters:
-        ValkeyConnectionString: !Ref ValkeyConnectionString
         InputQueueArn: !GetAtt GameInputQueue.Arn
+        StateTopicArn: !GetAtt GameStateTopic.TopicArn
         LeaderboardTableName: !Ref LeaderboardTable
         LeaderboardTableArn: !GetAtt LeaderboardTable.Arn
-        DynamoDbEndpointDnsName: !Select [1, !Split [":", !Select [0, !GetAtt DynamoDbVpcEndpoint.DnsEntries]]]
-        VpcSubnetIds: !Join [",", !Ref VpcSubnetIds]
-        VpcSecurityGroupIds: !Join [",", !Ref VpcSecurityGroupIds]
-        SqsEndpointDnsName: !Select [1, !Split [":", !Select [0, !GetAtt SqsVpcEndpoint.DnsEntries]]]
-
-  GameResponder:
-    Type: AWS::Serverless::Application
-    Properties:
-      Location: ./src/game-responder/game-responder.template.json
-      Parameters:
-        ValkeyConnectionString: !Ref ValkeyConnectionString
-        VpcSubnetIds: !Join [",", !Ref VpcSubnetIds]
-        VpcSecurityGroupIds: !Join [",", !Ref VpcSecurityGroupIds]
 
   LobbyTable:
     Type: AWS::DynamoDB::Table
@@ -183,14 +122,18 @@ Resources:
         Statement:
           - Effect: Allow
             Action: lambda:InvokeFunction
-            Resource:
-              - !GetAtt GameResponder.Outputs.FunctionArn
-              - !GetAtt LobbyFunction.Outputs.FunctionArn
+            Resource: !GetAtt LobbyFunction.Outputs.FunctionArn
           - Effect: Allow
             Action:
               - sqs:GetQueueUrl
               - sqs:SendMessage
             Resource: !GetAtt GameInputQueue.Arn
+          - Effect: Allow
+            Action:
+              - sns:Subscribe
+              - sns:Unsubscribe
+              - sns:ListSubscriptionsByTopic
+            Resource: !GetAtt GameStateTopic.TopicArn
           - Effect: Allow
             Action: cloudwatch:PutMetricData
             Resource: "*"
@@ -211,15 +154,6 @@ Resources:
         Networks:
           - !Ref ClientCidrToAllow
       Destinations:
-        - Description: Returns the latest game state from the responder Lambda.
-          Role:
-            Arn: !GetAtt DestinationRole.Arn
-          Batching:
-            Count: 10
-            TimeoutInSeconds: 0.015
-          MetricsEnabled: true
-          LogGroupName: !Ref DestinationLogs
-          DestinationArn: !GetAtt GameResponder.Outputs.FunctionArn
         - Description: Queues client input for the game loop.
           Arguments:
             MessageGroupIdExpression: "[4:5]"
@@ -232,6 +166,18 @@ Resources:
           MetricsEnabled: true
           LogGroupName: !Ref DestinationLogs
           DestinationArn: !GetAtt GameInputQueue.Arn
+
+  GameStatePacketSource:
+    Type: Custom::ProxylityUdpGatewayPacketSource
+    DependsOn: DestinationPolicy
+    Properties:
+      ServiceToken: !FindInMap [ProxylityConfig, !Ref AWS::Region, ServiceToken]
+      ApiKey: !FindInMap [ProxylityConfig, Account, ApiKey]
+      Enabled: true
+      ListenerName: !Ref GameListener
+      SnsTopicSource:
+        Role: !GetAtt DestinationRole.Arn
+        TopicArn: !GetAtt GameStateTopic.TopicArn
 
   LobbyListener:
     Type: Custom::ProxylityUdpGatewayListener
@@ -265,8 +211,6 @@ Outputs:
     Value: !Ref GameInputQueue
   GameLoopFunctionArn:
     Value: !GetAtt GameLoop.Outputs.FunctionArn
-  ResponderFunctionArn:
-    Value: !GetAtt GameResponder.Outputs.FunctionArn
   LobbyEndpoint:
     Value: !Sub ${LobbyListener.Domain}.proxylity.com:${LobbyListener.Port}
   LobbyFunctionArn:

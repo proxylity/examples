@@ -1,6 +1,7 @@
 namespace game_loop;
 
-public record struct InputRecord(uint gameId, byte playerId, uint millis, bool leftPressed, bool rightPressed, bool thrustPressed, bool shootPressed, byte[] signature, byte[] payload);
+public readonly record struct ClientRoute(string address, int port);
+public record struct InputRecord(uint gameId, byte playerId, uint millis, bool leftPressed, bool rightPressed, bool thrustPressed, bool shootPressed, byte[] signature, byte[] payload, ClientRoute? route);
 public record class Player(byte id, nkast.Aether.Physics2D.Dynamics.Body body, byte[] token)
 {
     public int score = 0;
@@ -23,8 +24,9 @@ public enum GameStatus : byte
     EndedWithError = 10
 }
 
-public record struct GameState(uint gameId, Dictionary<byte, Player> players, Dictionary<byte, SpaceRock> spaceRocks, List<Shot> shots, List<Action> deferred, uint currentMillis)
+public record class GameState(uint gameId, Dictionary<byte, Player> players, Dictionary<byte, SpaceRock> spaceRocks, List<Shot> shots, List<Action> deferred, uint currentMillis)
 {
+    public uint currentMillis { get; set; } = currentMillis;
     public GameStatus status = GameStatus.WaitingForPlayers;
 
     public const int GAME_DURATION_SECONDS = 300;
