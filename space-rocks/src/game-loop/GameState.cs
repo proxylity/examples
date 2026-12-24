@@ -5,11 +5,16 @@ public record struct InputRecord(uint gameId, byte playerId, uint millis, bool l
 public record class Player(byte id, nkast.Aether.Physics2D.Dynamics.Body body, byte[] token)
 {
     public int score = 0;
+    public float health = GameState.MAX_PLAYER_HEALTH;
     public uint livedUntilMillis;
     public uint lastInputMillis;
     public uint lastShotMillis;
 };
-public record struct SpaceRock(byte id, nkast.Aether.Physics2D.Dynamics.Body body, float size);
+public record class SpaceRock(byte id, nkast.Aether.Physics2D.Dynamics.Body body, float size)
+{
+    public float size = size;
+    public float health = 100f;
+}
 public record struct Shot(byte id, nkast.Aether.Physics2D.Dynamics.Body body, uint firedAtMillis)
 {
     public required Player player;
@@ -45,10 +50,16 @@ public record class GameState(uint gameId, Dictionary<byte, Player> players, Dic
     public const int MAX_SHOTS = PLAYERS * MAX_SHOTS_PER_PLAYER;
 
     public const float MAX_PLAYER_SPEED = 20f;
+    public const float MAX_PLAYER_HEALTH = 100f;
     public const float ROTATION_STEP = MathF.PI / 45f; // 4 degrees per input
     public const float THRUST_FORCE = 22f;
+    public const float PLAYER_DENSITY = 0.35f;
+    public const float ROCK_DENSITY = 1.2f;
+    public const float COLLISION_RESTITUTION = 0.45f;
+    public const float ROCK_CHIP_DAMAGE = 20f;
+    public const float ROCK_SHATTER_DAMAGE = 140f;
 
-    public const int PLAYER_RECORD_SIZE = 30; // x(4) y(4) rotation(4) vx(4) vy(4) score(2), livedUntilMillis(4), lastInputMillis(4)
+    public const int PLAYER_RECORD_SIZE = 31; // x(4) y(4) rotation(4) vx(4) vy(4) score(2), livedUntilMillis(4), lastInputMillis(4), health(1)
     public const int SPACE_ROCK_RECORD_SIZE = 16; // x(4) y(4) rotation(4) id(1) sizeClass(1) reserved(2)
     public const int SHOT_RECORD_SIZE = 18; // x(4) y(4) vx(4) vy(4) player(1), reserved(1)
     public const int HEADER_SIZE = 8; // message type(1) player count(1) space rock count(1) shot count(1) currentMillis(4)

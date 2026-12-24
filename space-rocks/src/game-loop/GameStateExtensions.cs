@@ -11,6 +11,7 @@ public static class GameStateExtensions
         if (player.livedUntilMillis == uint.MaxValue)
         {
             player.livedUntilMillis = gameState.currentMillis;
+            player.health = 0;
             return true;
         }
         else return false;
@@ -208,6 +209,7 @@ public static class GameStateExtensions
             offset += 4;
             BinaryPrimitives.WriteUInt32LittleEndian(gameState.buffer.AsSpan(offset), player.lastInputMillis);
             offset += 4;
+            gameState.buffer[offset++] = (byte)Math.Clamp((int)MathF.Ceiling(player.health), 0, 100);
         }
         foreach (var spaceRock in gameState.spaceRocks.Values)
         {

@@ -419,33 +419,65 @@ public class Function
 
     internal sealed record StatePublication(byte[] payload, ClientRoute[] routes);
 
-    private static void InitializeWorld(World world, GameState game_state, byte[][] player_tokens)
+    internal static void InitializeWorld(World world, GameState game_state, byte[][] player_tokens)
     {
-        // Create player avatars for each player_token
+        const float shipRingRadius = 16f;
+        var arenaCenter = new Vector2(GameState.WORLD_WIDTH / 2f, GameState.WORLD_HEIGHT / 2f);
+
         for (byte i = 0; i < player_tokens.Length; i++)
         {
-            var pos = new Vector2(10 + i * 10, GameState.WORLD_HEIGHT / 2);
-            var body = CreatePlayerBody(world, pos);
+            var angle = -MathF.PI / 2f + MathF.Tau * i / Math.Max(1, player_tokens.Length);
+            var pos = arenaCenter + new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * shipRingRadius;
+            var body = CreatePlayerBody(world, pos, angle);
             body.FixtureList[0].CollisionGroup = (short)-(i + 1);
             Player player = new(i, body, player_tokens[i]) { livedUntilMillis = uint.MaxValue };
             body.Tag = player;
             game_state.players[i] = player;
         }
-        // create npc players if less than PLAYER_COUNT
         for (byte i = (byte)player_tokens.Length; i < GameState.PLAYERS; i++)
         {
-            var pos = new Vector2(i * 5, GameState.WORLD_HEIGHT / 2);
-            var body = CreatePlayerBody(world, pos);
+            var angle = -MathF.PI / 2f + MathF.Tau * i / GameState.PLAYERS;
+            var pos = arenaCenter + new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * shipRingRadius;
+            var body = CreatePlayerBody(world, pos, angle);
             body.Enabled = false;
-            Player player = new(i, body, []) { livedUntilMillis = 0 }; // npc players never lived (for now)
+            Player player = new(i, body, []) { livedUntilMillis = 0, health = 0 }; // npc players never lived (for now)
             body.Tag = player;
             game_state.players[i] = player;
         }
 
-        // Create the initial space rock field, randomly spinning
+        var rockPositions = new List<Vector2>(GameState.SPACE_ROCKS);
         for (byte i = 0; i < GameState.SPACE_ROCKS; i++)
         {
-            var pos = new Vector2(Random.Shared.Next(0, (int)GameState.WORLD_WIDTH), Random.Shared.Next(0, (int)GameState.WORLD_HEIGHT));
+            const float minimumSeparation = 7.5f;
+            const float outerRadius = 40f;
+            var pos = arenaCenter;
+            var placed = false;
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                var slotAngle = MathF.Tau * i / GameState.SPACE_ROCKS;
+                var jitter = (float)(Random.Shared.NextDouble() - 0.5) *
+                    MathF.Tau / GameState.SPACE_ROCKS * 0.45f;
+                var angle = slotAngle + jitter;
+                var radius = outerRadius + (float)(Random.Shared.NextDouble() * 6 - 3);
+                pos = arenaCenter + new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * radius;
+                if (rockPositions.All(other => WrappedDistanceSquared(pos, other) >=
+                    minimumSeparation * minimumSeparation))
+                {
+                    placed = true;
+                    break;
+                }
+            }
+            if (!placed)
+            {
+                var angle = MathF.Tau * i / GameState.SPACE_ROCKS;
+                pos = arenaCenter + new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * outerRadius;
+                if (rockPositions.Any(other => WrappedDistanceSquared(pos, other) <
+                    minimumSeparation * minimumSeparation))
+                {
+                    throw new InvalidOperationException("Unable to place initial space rock without overlap.");
+                }
+            }
+            rockPositions.Add(pos);
             var body = CreateSpaceRockBody(world, i, 4f * GameState.SPACE_ROCK_SCALE, pos, 0);
             body.AngularVelocity = (float)(Random.Shared.NextDouble() * 2 - 1); // Random spin
             var heading = (float)(Random.Shared.NextDouble() * Math.Tau);
@@ -457,24 +489,24 @@ public class Function
         }
     }
 
-    private static Body CreatePlayerBody(World world, Vector2 position)
+    internal static Body CreatePlayerBody(World world, Vector2 position, float rotation = 0)
     {
-        var body = world.CreateRectangle(3f, 2f, 1f, position, 0, BodyType.Dynamic);
+        var body = world.CreateRectangle(3f, 2f, GameState.PLAYER_DENSITY, position, rotation, BodyType.Dynamic);
         body.Remove(body.FixtureList[0]);
-        body.CreateFixture(new nkast.Aether.Physics2D.Collision.Shapes.PolygonShape(
+        var fixture = body.CreateFixture(new nkast.Aether.Physics2D.Collision.Shapes.PolygonShape(
             [
                 new Vector2(1.8f, 0f),
                 new Vector2(-1.2f, -1f),
                 new Vector2(-1.2f, 1f)
             ],
-            1f));
+            GameState.PLAYER_DENSITY));
+        fixture.Restitution = GameState.COLLISION_RESTITUTION;
+        fixture.Friction = 0.35f;
         return body;
     }
 
-    private static void InitializeCollisionHandlers(World world, GameState game_state)
+    internal static void InitializeCollisionHandlers(World world, GameState game_state)
     {
-        // setup collision callbacks. Before stepping the world the list of objects to
-        // remove should be cleared, then checked after stepping the world.
         world.ContactManager.BeginContact += (contact) =>
         {
             var bodyA = contact.FixtureA.Body;
@@ -503,7 +535,10 @@ public class Function
                     }
                 case (SpaceRock a, SpaceRock b):
                     {
-                        return false; // no collision effect
+                        var impact = CalculateCollisionImpact(bodyA, bodyB);
+                        game_state.deferred.Add(() => DamageSpaceRocks(
+                            world, game_state, a, b, impact));
+                        return true;
                     }
                 case (Shot a, Shot b):
                     {
@@ -591,30 +626,150 @@ public class Function
                     }
                 case (SpaceRock a, Player b):
                     {
-                        game_state.deferred.Add(() =>
-                        {
-                            if (game_state.Remove(b))
-                            {
-                                world.RemoveBody(b.body);
-                            }
-                        });
+                        var impact = CalculateCollisionImpact(bodyA, bodyB);
+                        game_state.deferred.Add(() => DamageShipRockCollision(
+                            world, game_state, b, a, impact));
                         return true;
                     }
                 case (Player a, SpaceRock b):
                     {
-                        game_state.deferred.Add(() =>
-                        {
-                            if (game_state.Remove(a))
-                            {
-                                world.RemoveBody(a.body);
-                            }
-                        });
+                        var impact = CalculateCollisionImpact(bodyA, bodyB);
+                        game_state.deferred.Add(() => DamageShipRockCollision(
+                            world, game_state, a, b, impact));
                         return true;
                     }
                 default: return false; // default is no collision effect, but does that matter?
             }
             ;
         };
+    }
+
+    private static CollisionImpact CalculateCollisionImpact(Body a, Body b)
+    {
+        var delta = b.Position - a.Position;
+        var normal = delta.LengthSquared() > 0
+            ? Vector2.Normalize(delta)
+            : Vector2.UnitX;
+        var relativeVelocity = b.LinearVelocity - a.LinearVelocity;
+        var normalSpeed = MathF.Abs(Vector2.Dot(relativeVelocity, normal));
+        var tangentSpeed = MathF.Abs(relativeVelocity.X * normal.Y - relativeVelocity.Y * normal.X);
+        var inverseMass = (a.Mass > 0 ? 1f / a.Mass : 0) +
+            (b.Mass > 0 ? 1f / b.Mass : 0);
+        var reducedMass = inverseMass > 0 ? 1f / inverseMass : 0;
+        var angularSpeed = MathF.Abs(a.AngularVelocity - b.AngularVelocity);
+        var energy = 0.5f * reducedMass *
+            (normalSpeed * normalSpeed + tangentSpeed * tangentSpeed * 0.2f +
+             angularSpeed * angularSpeed * 0.6f);
+        return new(energy, normal);
+    }
+
+    private static void DamageSpaceRocks(
+        World world,
+        GameState gameState,
+        SpaceRock first,
+        SpaceRock second,
+        CollisionImpact impact)
+    {
+        var damage = impact.Energy * 0.6f;
+        DamageSpaceRock(world, gameState, first, damage, -impact.Normal);
+        DamageSpaceRock(world, gameState, second, damage, impact.Normal);
+    }
+
+    private static void DamageSpaceRock(
+        World world,
+        GameState gameState,
+        SpaceRock spaceRock,
+        float damage,
+        Vector2 breakDirection)
+    {
+        if (damage <= 0 || !gameState.spaceRocks.TryGetValue(spaceRock.id, out var current) ||
+            !ReferenceEquals(current, spaceRock))
+        {
+            return;
+        }
+
+        spaceRock.health -= damage;
+        if (damage >= GameState.ROCK_SHATTER_DAMAGE || spaceRock.health <= 0)
+        {
+            if (gameState.Remove(spaceRock))
+            {
+                SplitSpaceRock(world, gameState, spaceRock);
+            }
+        }
+        else if (damage >= GameState.ROCK_CHIP_DAMAGE)
+        {
+            ChipSpaceRock(world, gameState, spaceRock, breakDirection);
+        }
+    }
+
+    private static void DamageShipRockCollision(
+        World world,
+        GameState gameState,
+        Player player,
+        SpaceRock spaceRock,
+        CollisionImpact impact)
+    {
+        var damage = impact.Energy * 0.35f;
+        if (damage > 0)
+        {
+            player.health = MathF.Max(0, player.health - damage);
+        }
+
+        if (player.health <= 0 && gameState.Remove(player))
+        {
+            world.RemoveBody(player.body);
+        }
+
+        var rockDirection = spaceRock.body.Position - player.body.Position;
+        if (rockDirection.LengthSquared() > 0)
+        {
+            rockDirection = Vector2.Normalize(rockDirection);
+        }
+        DamageSpaceRock(world, gameState, spaceRock, damage, rockDirection);
+    }
+
+    private static void ChipSpaceRock(
+        World world,
+        GameState gameState,
+        SpaceRock spaceRock,
+        Vector2 breakDirection)
+    {
+        if (spaceRock.size <= GameState.MIN_SPACE_ROCK_SIZE * 1.01f ||
+            gameState.spaceRocks.Count >= GameState.MAX_SPACE_ROCKS)
+        {
+            return;
+        }
+
+        if (breakDirection.LengthSquared() == 0)
+        {
+            breakDirection = Vector2.UnitX;
+        }
+        else
+        {
+            breakDirection = Vector2.Normalize(breakDirection);
+        }
+
+        var childSize = GameState.MIN_SPACE_ROCK_SIZE;
+        var remainingSize = MathF.Sqrt(MathF.Max(
+            childSize * childSize,
+            spaceRock.size * spaceRock.size - childSize * childSize));
+        spaceRock.size = remainingSize;
+        ReplaceSpaceRockShape(spaceRock.body, spaceRock.id, remainingSize);
+
+        var id = Enumerable.Range(0, GameState.MAX_SPACE_ROCKS)
+            .Select(i => (byte)i)
+            .First(candidate => !gameState.spaceRocks.ContainsKey(candidate));
+        var tangent = new Vector2(-breakDirection.Y, breakDirection.X);
+        var offset = breakDirection * ((spaceRock.size + childSize) * 0.5f + 0.3f);
+        var body = CreateSpaceRockBody(
+            world, id, childSize, spaceRock.body.Position + offset, spaceRock.body.Rotation);
+        body.LinearVelocity = spaceRock.body.LinearVelocity +
+            breakDirection * 2f + tangent * spaceRock.body.AngularVelocity;
+        body.AngularVelocity = spaceRock.body.AngularVelocity +
+            (float)(Random.Shared.NextDouble() * 2 - 1);
+        var child = new SpaceRock(id, body, childSize) { health = 40f };
+        body.Tag = child;
+        gameState.spaceRocks[id] = child;
     }
 
     private static void SplitSpaceRock(World world, GameState gameState, SpaceRock spaceRock)
@@ -654,26 +809,48 @@ public class Function
             body.LinearVelocity = spaceRock.body.LinearVelocity + velocityDelta * direction;
             body.AngularVelocity = spaceRock.body.AngularVelocity
                 + (float)(Random.Shared.NextDouble() * 2 - 1);
-            var child = new SpaceRock(id, body, childSize);
+            var child = new SpaceRock(id, body, childSize) { health = 100f * childSize / spaceRock.size };
             body.Tag = child;
             gameState.spaceRocks[id] = child;
         }
     }
 
-    private static Body CreateSpaceRockBody(
+    internal static Body CreateSpaceRockBody(
         World world,
         byte id,
         float size,
         Vector2 position,
         float rotation)
     {
-        var body = world.CreateRectangle(size, size, 1f, position, rotation, BodyType.Dynamic);
+        var body = world.CreateRectangle(size, size, GameState.ROCK_DENSITY, position, rotation, BodyType.Dynamic);
         body.Remove(body.FixtureList[0]);
-        body.CreateFixture(new nkast.Aether.Physics2D.Collision.Shapes.PolygonShape(
-            SpaceRockVertices(id, size),
-            1f));
+        ReplaceSpaceRockShape(body, id, size);
         return body;
     }
+
+    private static void ReplaceSpaceRockShape(Body body, byte id, float size)
+    {
+        foreach (var oldFixture in body.FixtureList.ToArray())
+        {
+            body.Remove(oldFixture);
+        }
+        var fixture = body.CreateFixture(new nkast.Aether.Physics2D.Collision.Shapes.PolygonShape(
+            SpaceRockVertices(id, size),
+            GameState.ROCK_DENSITY));
+        fixture.Restitution = GameState.COLLISION_RESTITUTION;
+        fixture.Friction = 0.35f;
+    }
+
+    private static float WrappedDistanceSquared(Vector2 a, Vector2 b)
+    {
+        var x = MathF.Abs(a.X - b.X);
+        var y = MathF.Abs(a.Y - b.Y);
+        x = MathF.Min(x, GameState.WORLD_WIDTH - x);
+        y = MathF.Min(y, GameState.WORLD_HEIGHT - y);
+        return x * x + y * y;
+    }
+
+    private readonly record struct CollisionImpact(float Energy, Vector2 Normal);
 
     private static nkast.Aether.Physics2D.Common.Vertices SpaceRockVertices(byte id, float size)
     {

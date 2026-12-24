@@ -57,6 +57,7 @@ public class SpaceRocksGame : Game
     readonly List<Particle> _particles = [];
     readonly List<Vector2> _previousShotPositions = [];
     int _previousShotCount;
+    readonly Dictionary<byte, Vector2> _previousRockPositions = [];
 
     byte[] _receivedState = [];
     byte[] _localState = [];
@@ -96,6 +97,7 @@ public class SpaceRocksGame : Game
     uint _serverMillis;
     uint _lastAppliedServerMillis;
     ushort _playerScore;
+    byte _playerHealth;
     int _alivePlayers;
     int _spaceRockCount;
     readonly List<(byte Id, ushort Score, bool Alive)> _playerScores = [];
@@ -340,14 +342,17 @@ public class SpaceRocksGame : Game
                 for (var copy = 0; copy < count; copy++)
                 {
                     var copyOffset = offset + wrapOffsets[copy] * scale;
+                    if (playerIndex == _playerId)
+                    {
+                        FillPolygonBody(_spriteBatch, body, polygon, copyOffset, scale, Color.Cyan);
+                    }
                     for (var i = 0; i < vertices.Count; i++)
                     {
                         var v1 = WorldToScreen(body.GetWorldPoint(vertices[i]), copyOffset, scale);
                         var v2 = WorldToScreen(body.GetWorldPoint(vertices[(i + 1) % vertices.Count]), copyOffset, scale);
                         if (playerIndex == _playerId)
                         {
-                            DrawLine(_spriteBatch, v1, v2, Color.DarkCyan, 4f);
-                            DrawLine(_spriteBatch, v1, v2, Color.Cyan, 2f);
+                            DrawLine(_spriteBatch, v1, v2, Color.White, 1.5f);
                         }
                         else if (playerIndex >= 0)
                         {
@@ -464,7 +469,8 @@ public class SpaceRocksGame : Game
             var spaceRockCount = state[2];
             _spaceRockCount = spaceRockCount;
             var shotCount = state[3];
-            var expectedLength = 8 + playerCount * 30 + spaceRockCount * 16 + shotCount * 18;
+            const int playerRecordSize = 31;
+            var expectedLength = 8 + playerCount * playerRecordSize + spaceRockCount * 16 + shotCount * 18;
             if (state.Length < expectedLength)
             {
                 return;
@@ -489,7 +495,7 @@ public class SpaceRocksGame : Game
             }
             for(int i = 0; i < playerCount; ++i) {
                 // player
-                var offset = 8 + i * 30;
+                var offset = 8 + i * playerRecordSize;
                 var x = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset));
                 var y = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset + 4));
                 var pos = new Vector2(x, y);
@@ -500,6 +506,7 @@ public class SpaceRocksGame : Game
                 var score = BinaryPrimitives.ReadUInt16LittleEndian(_localState.AsSpan(offset + 20));
                 var millis = BinaryPrimitives.ReadUInt32LittleEndian(_localState.AsSpan(offset + 22));
                 var appliedInputMillis = BinaryPrimitives.ReadUInt32LittleEndian(_localState.AsSpan(offset + 26));
+                var health = _localState[offset + 30];
 
                 if (millis != 0)
                 {
@@ -511,9 +518,13 @@ public class SpaceRocksGame : Game
                     }
                 }
 
-                if (i == _playerId && appliedInputMillis != 0)
+                if (i == _playerId)
                 {
                     _playerScore = score;
+                    _playerHealth = health;
+                }
+                if (i == _playerId && appliedInputMillis != 0)
+                {
                     var inputToStateMs = ElapsedMillis(appliedInputMillis, clientMillis);
                     _inputToStateMs = Smooth(_inputToStateMs, inputToStateMs);
                     _hasInputLatency = true;
@@ -542,9 +553,10 @@ public class SpaceRocksGame : Game
             {
                 body.Enabled = false;
             }
+            var currentRockPositions = new Dictionary<byte, Vector2>(spaceRockCount);
             for(int i = 0; i < spaceRockCount; ++i) {
                 // space rock
-                var offset = 8 + playerCount * 30 + i * 16;
+                var offset = 8 + playerCount * playerRecordSize + i * 16;
                 var x = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset));
                 var y = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset + 4));
                 var pos = new Vector2(x, y);
@@ -569,7 +581,12 @@ public class SpaceRocksGame : Game
                 body.Position = pos;
                 body.Rotation = rotation;
                 body.Enabled = true;
+                currentRockPositions[id] = pos;
             }
+            EmitRockParticles(currentRockPositions);
+            _previousRockPositions.Clear();
+            foreach (var rock in currentRockPositions)
+                _previousRockPositions[rock.Key] = rock.Value;
             var currentShotPositions = new List<Vector2>(shotCount);
             while (_shotBodies.Count < shotCount)
             {
@@ -585,7 +602,7 @@ public class SpaceRocksGame : Game
                     continue;
                 }
 
-                var offset = 8 + playerCount * 30 + spaceRockCount * 16 + i * 18;
+                var offset = 8 + playerCount * playerRecordSize + spaceRockCount * 16 + i * 18;
                 var x = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset));
                 var y = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset + 4));
                 var vx = BinaryPrimitives.ReadSingleLittleEndian(_localState.AsSpan(offset + 8));
@@ -627,6 +644,54 @@ public class SpaceRocksGame : Game
             new Vector2(0, 0.5f),
             SpriteEffects.None,
             0);
+    }
+
+    private void FillPolygonBody(
+        SpriteBatch spriteBatch,
+        nkast.Aether.Physics2D.Dynamics.Body body,
+        nkast.Aether.Physics2D.Collision.Shapes.PolygonShape polygon,
+        Vector2 offset,
+        float scale,
+        Color color)
+    {
+        Span<Vector2> points = stackalloc Vector2[polygon.Vertices.Count];
+        var minY = int.MaxValue;
+        var maxY = int.MinValue;
+        for (var i = 0; i < polygon.Vertices.Count; i++)
+        {
+            points[i] = WorldToScreen(body.GetWorldPoint(polygon.Vertices[i]), offset, scale);
+            minY = Math.Min(minY, (int)MathF.Floor(points[i].Y));
+            maxY = Math.Max(maxY, (int)MathF.Ceiling(points[i].Y));
+        }
+
+        for (var y = minY; y <= maxY; y++)
+        {
+            var scanY = y + 0.5f;
+            var intersections = 0;
+            var left = float.MaxValue;
+            var right = float.MinValue;
+            for (var i = 0; i < points.Length; i++)
+            {
+                var start = points[i];
+                var end = points[(i + 1) % points.Length];
+                if ((start.Y <= scanY && end.Y > scanY) ||
+                    (end.Y <= scanY && start.Y > scanY))
+                {
+                    var x = start.X + (scanY - start.Y) * (end.X - start.X) / (end.Y - start.Y);
+                    left = MathF.Min(left, x);
+                    right = MathF.Max(right, x);
+                    intersections++;
+                }
+            }
+            if (intersections >= 2)
+            {
+                var startX = (int)MathF.Floor(left);
+                var endX = (int)MathF.Ceiling(right);
+                spriteBatch.Draw(_pixelTexture,
+                    new Rectangle(startX, y, Math.Max(1, endX - startX + 1), 1),
+                    color);
+            }
+        }
     }
 
     private static Vector2 WorldToScreen(Vector2 point, Vector2 offset, float scale)
@@ -822,10 +887,12 @@ public class SpaceRocksGame : Game
         _particles.Clear();
         _previousShotPositions.Clear();
         _previousShotCount = 0;
+        _previousRockPositions.Clear();
         _serverStatus = 0;
         _serverMillis = 0;
         _lastAppliedServerMillis = 0;
         _playerScore = 0;
+        _playerHealth = 0;
         _alivePlayers = 0;
         _spaceRockCount = 0;
         _playerScores.Clear();
@@ -887,6 +954,40 @@ public class SpaceRocksGame : Game
         }
     }
 
+    private void EmitRockParticles(Dictionary<byte, Vector2> currentRockPositions)
+    {
+        if (_previousRockPositions.Count == 0)
+            return;
+
+        foreach (var previous in _previousRockPositions)
+        {
+            if (currentRockPositions.ContainsKey(previous.Key))
+                continue;
+            EmitRockBurst(previous.Value);
+        }
+        foreach (var current in currentRockPositions)
+        {
+            if (_previousRockPositions.ContainsKey(current.Key))
+                continue;
+            EmitRockBurst(current.Value);
+        }
+    }
+
+    private void EmitRockBurst(Vector2 position)
+    {
+        for (var i = 0; i < 10; i++)
+        {
+            var angle = (float)(Random.Shared.NextDouble() * Math.Tau);
+            var speed = 1.5f + (float)Random.Shared.NextDouble() * 4f;
+            _particles.Add(new Particle(
+                position,
+                new Vector2(MathF.Cos(angle), MathF.Sin(angle)) * speed,
+                0.45,
+                i % 2 == 0 ? Color.White : Color.Orange,
+                0.35f));
+        }
+    }
+
     private void UpdateParticles(double elapsedSeconds)
     {
         for (var i = _particles.Count - 1; i >= 0; i--)
@@ -926,7 +1027,7 @@ public class SpaceRocksGame : Game
         var panelColor = new Color(24, 35, 54);
         var mutedColor = new Color(160, 177, 198);
         spriteBatch.Draw(_pixelTexture, new Rectangle(12, 12, viewport.Width - 24, 48), panelColor);
-        var hud = $"SCORE {_playerScore}  |  ALIVE {_alivePlayers}  |  ROCKS {_spaceRockCount}  |  " +
+        var hud = $"SCORE {_playerScore}  |  HULL {_playerHealth}%  |  ALIVE {_alivePlayers}  |  ROCKS {_spaceRockCount}  |  " +
                   $"TIME {Math.Max(0, (GameStateDurationMs - Math.Max(0, (int)_serverMillis - 3000)) / 1000)}s";
         DrawText(spriteBatch, hud, new Vector2(24, 14), Color.White);
         var input = _hasInputLatency ? $"{_inputToStateMs:0}ms" : "--";
