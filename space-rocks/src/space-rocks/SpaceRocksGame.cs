@@ -48,6 +48,9 @@ public class SpaceRocksGame : Game
     private GraphicsDeviceManager _graphics;
     private SpriteBatch _spriteBatch;
     private RasterizerState _arenaRasterizer;
+    int _windowedWidth = 1280;
+    int _windowedHeight = 720;
+    bool _changingDisplayMode;
 
     private Texture2D _pixelTexture;
     private SpriteFont _hudFont;
@@ -110,7 +113,11 @@ public class SpaceRocksGame : Game
             texture2DReader,
             () => CreateContentReader("Microsoft.Xna.Framework.Content.Texture2DReader"));
 
-        _graphics = new GraphicsDeviceManager(this);
+        _graphics = new GraphicsDeviceManager(this)
+        {
+            PreferredBackBufferWidth = _windowedWidth,
+            PreferredBackBufferHeight = _windowedHeight
+        };
         _physicsWorld = new World(Vector2.Zero);
         Content.RootDirectory = "Content";
         IsMouseVisible = true;
@@ -120,6 +127,8 @@ public class SpaceRocksGame : Game
         _clientId = clientId;
         _displayName = displayName;
         _udpClient = new UdpClient();
+        Window.AllowUserResizing = true;
+        Window.ClientSizeChanged += OnClientSizeChanged;
         Window.TextInput += OnTextInput;
 
         TargetElapsedTime = TimeSpan.FromMilliseconds(50);
@@ -169,6 +178,8 @@ public class SpaceRocksGame : Game
     protected override void Update(GameTime gameTime)
     {
         var keyboard = Keyboard.GetState();
+        if (keyboard.IsKeyDown(Keys.F11) && _previousKeyboard.IsKeyUp(Keys.F11))
+            ToggleFullscreen();
         if (GamePad.GetState(PlayerIndex.One).Buttons.Back == ButtonState.Pressed ||
             (keyboard.IsKeyDown(Keys.Escape) && _previousKeyboard.IsKeyUp(Keys.Escape) && !_typingChat))
             Exit();
@@ -210,6 +221,73 @@ public class SpaceRocksGame : Game
         _previousMouse = Mouse.GetState();
 
         base.Update(gameTime);
+    }
+
+    private void OnClientSizeChanged(object sender, EventArgs eventArgs)
+    {
+        if (_changingDisplayMode || _graphics.IsFullScreen)
+            return;
+
+        var width = Window.ClientBounds.Width;
+        var height = Window.ClientBounds.Height;
+        if (width <= 0 || height <= 0 ||
+            width == _graphics.PreferredBackBufferWidth &&
+            height == _graphics.PreferredBackBufferHeight)
+        {
+            return;
+        }
+
+        _windowedWidth = width;
+        _windowedHeight = height;
+        _graphics.PreferredBackBufferWidth = width;
+        _graphics.PreferredBackBufferHeight = height;
+        _graphics.ApplyChanges();
+    }
+
+    private void ToggleFullscreen()
+    {
+        _changingDisplayMode = true;
+        try
+        {
+            if (_graphics.IsFullScreen)
+            {
+                _graphics.PreferredBackBufferWidth = _windowedWidth;
+                _graphics.PreferredBackBufferHeight = _windowedHeight;
+                _graphics.IsFullScreen = false;
+            }
+            else
+            {
+                var display = BestFullscreenMode();
+                _windowedWidth = Math.Max(1, Window.ClientBounds.Width);
+                _windowedHeight = Math.Max(1, Window.ClientBounds.Height);
+                _graphics.PreferredBackBufferWidth = display.Width;
+                _graphics.PreferredBackBufferHeight = display.Height;
+                _graphics.IsFullScreen = true;
+                _graphics.HardwareModeSwitch = true;
+            }
+
+            _graphics.ApplyChanges();
+        }
+        finally
+        {
+            _changingDisplayMode = false;
+        }
+    }
+
+    private static DisplayMode BestFullscreenMode()
+    {
+        var adapter = GraphicsAdapter.DefaultAdapter;
+        var nativeMode = adapter.CurrentDisplayMode;
+        var nativeAspect = (double)nativeMode.Width / nativeMode.Height;
+        const double aspectTolerance = 0.005;
+
+        return adapter.SupportedDisplayModes
+            .Where(mode =>
+                Math.Abs((double)mode.Width / mode.Height - nativeAspect) <= aspectTolerance)
+            .OrderBy(mode => Math.Abs(mode.Height - 1280))
+            .ThenBy(mode => Math.Abs(mode.Width - 1920))
+            .ThenBy(mode => mode.Width * mode.Height)
+            .FirstOrDefault() ?? nativeMode;
     }
 
     protected override void Draw(GameTime gameTime)
